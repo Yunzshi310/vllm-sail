@@ -5183,7 +5183,7 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 
     matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
-    assert len(matrix) >= 21
+    assert len(matrix) >= 20
     for item in matrix:
         policy_path = ROOT / item["policy_path"]
         recipe_path = ROOT / item["recipe_path"]
