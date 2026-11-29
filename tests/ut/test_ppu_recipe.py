@@ -1921,7 +1921,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
     )[1].split("## Nightly CI — Remaining Legacy Accuracy Cases", 1)[0]
     assert "`glm-5.3-decode`" in fast_section
-    assert "`glm-5.3-decode`" in nightly_section
+    assert "`glm-5.3-decode`" not in nightly_section
     for token in (
         "`fp8` (`fp8`)",
         "`decode_ep`",
@@ -3275,9 +3275,7 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
     assert nightly_by_key["glm-5.3"]["preset"] == "prefill"
-    assert "glm-5.3-decode" in nightly_by_key
-    assert nightly_by_key["glm-5.3-decode"]["ppu_count"] == 8
-    assert nightly_by_key["glm-5.3-decode"]["preset"] == "decode"
+    assert "glm-5.3-decode" not in nightly_by_key
 
     # Synthetic multi-node, PD disagg, and 810E policies in an isolated tree
     shutil.copytree(ROOT / "tests/ppu", tmp_path / "tests/ppu")
@@ -8113,7 +8111,7 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
     from tests.e2e.models import _accuracy_gate as accuracy_gate
 
     matrix = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
-    assert len(matrix) >= 21
+    assert len(matrix) == 13
     for item in matrix:
         policy_path = ROOT / item["policy_path"]
         recipe_path = ROOT / item["recipe_path"]
