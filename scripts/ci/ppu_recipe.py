@@ -4174,18 +4174,103 @@ def _validate_flag_list(
                 )
 
 
+_HUMAN_READABLE_INT_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgGtT])$")
+_DECIMAL_INT_MULTIPLIERS: dict[str, int] = {
+    "k": 10**3,
+    "m": 10**6,
+    "g": 10**9,
+    "t": 10**12,
+}
+_BINARY_INT_MULTIPLIERS: dict[str, int] = {
+    "K": 2**10,
+    "M": 2**20,
+    "G": 2**30,
+    "T": 2**40,
+}
+_HUMAN_READABLE_INT_OR_AUTO_FLAGS = frozenset({"--max-model-len"})
+_HUMAN_READABLE_INT_FLAGS = frozenset(
+    {
+        "--kv-cache-memory-bytes",
+        "--max-num-batched-tokens",
+        "--max-num-queued-tokens",
+        "--max-num-scheduled-tokens",
+        "--safetensors-prefetch-block-size",
+    }
+)
+_INT_FLAGS = frozenset(
+    {
+        "--api-server-count",
+        "--block-size",
+        "--cpu-distributed-timeout-seconds",
+        "--data-parallel-rank",
+        "--data-parallel-rpc-port",
+        "--data-parallel-size",
+        "--data-parallel-size-local",
+        "--data-parallel-start-rank",
+        "--data-parallel-supervisor-port",
+        "--distributed-timeout-seconds",
+        "--grpc-port",
+        "--master-port",
+        "--max-num-seqs",
+        "--nnodes",
+        "--node-rank",
+        "--pipeline-parallel-size",
+        "--port",
+        "--prefill-context-parallel-size",
+        "--seed",
+        "--tensor-parallel-size",
+    }
+)
+_FLOAT_FLAGS = frozenset({"--gpu-memory-utilization"})
+
+
+def _parse_human_readable_int(raw: str) -> int:
+    """Parse vLLM human-readable integers (decimal k/m/g/t, binary K/M/G/T, or plain int)."""
+    text = raw.strip()
+    match = _HUMAN_READABLE_INT_RE.fullmatch(text)
+    if match:
+        number, suffix = match.groups()
+        if suffix in _DECIMAL_INT_MULTIPLIERS:
+            return int(float(number) * _DECIMAL_INT_MULTIPLIERS[suffix])
+        return int(number) * _BINARY_INT_MULTIPLIERS[suffix]
+    return int(text)
+
+
+def _parse_human_readable_int_or_auto(raw: str) -> int:
+    """Parse vLLM ``--max-model-len`` values where ``auto`` and ``-1`` are equivalent."""
+    text = raw.strip()
+    if text == "-1" or text.lower() == "auto":
+        return -1
+    return _parse_human_readable_int(text)
+
+
+def _canonical_flag_value(flag: str, val: str | None) -> str | None:
+    if val is None:
+        return None
+    if flag in JSON_FLAGS:
+        return json.dumps(json.loads(val), separators=(",", ":"), sort_keys=True)
+    try:
+        if flag in _HUMAN_READABLE_INT_OR_AUTO_FLAGS:
+            return str(_parse_human_readable_int_or_auto(val))
+        if flag in _HUMAN_READABLE_INT_FLAGS:
+            return str(_parse_human_readable_int(val))
+        if flag in _INT_FLAGS:
+            return str(int(val.strip()))
+        if flag in _FLOAT_FLAGS:
+            return repr(0.0 + float(val.strip()))
+    except ValueError:
+        return val
+    return val
+
+
 def _canonical_serving_signature(
     resolved: Mapping[str, Any],
 ) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]]:
     """Normalize resolved flags and server_env for semantic no-op comparison."""
-    parsed_flags: dict[str, str | None] = {}
-    for flag, val, _ in _parse_flag_entries(list(resolved["flags"])):
-        norm_val = val
-        if flag in JSON_FLAGS and val is not None:
-            norm_val = json.dumps(
-                json.loads(val), separators=(",", ":"), sort_keys=True
-            )
-        parsed_flags[flag] = norm_val
+    parsed_flags: dict[str, str | None] = {
+        flag: _canonical_flag_value(flag, val)
+        for flag, val, _ in _parse_flag_entries(list(resolved["flags"]))
+    }
     return (
         tuple(sorted(parsed_flags.items())),
         tuple(sorted(dict(resolved["server_env"]).items())),
