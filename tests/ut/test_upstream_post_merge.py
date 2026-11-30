@@ -6929,7 +6929,12 @@ new AsyncFunction("github", "context", "core", "require", script)(
 
     # Even after >MAX_EPHEMERAL_REVOKED_SHAS additional ephemeral failures, `main_green` stays revoked:
     cur_obj = json.loads(cur_branch.read_text(encoding="utf-8"))
-    for k in range(post_merge.MAX_EPHEMERAL_REVOKED_SHAS + 20):
+    seed_n = post_merge.MAX_EPHEMERAL_REVOKED_SHAS - 5
+    cur_obj["rc_branch_states"][branch]["revoked_shas"] = [
+        *(f"{k + 1:040x}" for k in range(seed_n - 1, -1, -1)),
+        *cur_obj["rc_branch_states"][branch]["revoked_shas"],
+    ]
+    for k in range(seed_n, post_merge.MAX_EPHEMERAL_REVOKED_SHAS + 20):
         cur_obj = post_merge.advance_cursor(
             cur_obj,
             verified_pin=pin_sha,
@@ -7130,7 +7135,12 @@ new AsyncFunction("github", "context", "core", "require", script)(
         "legacy-b-fail", legacy_seed, "rc_qualify", sha_b, branch, "fail"
     )
     leg_obj = json.loads(leg_cur.read_text(encoding="utf-8"))
-    for k in range(300):
+    leg_br = leg_obj["rc_branch_states"][branch]
+    leg_br["revoked_shas"] = [
+        *(f"{k + 1000:040x}" for k in range(274, -1, -1)),
+        *leg_br.get("revoked_shas", ()),
+    ]
+    for k in range(275, 300):
         leg_obj = post_merge.advance_cursor(
             leg_obj,
             verified_pin=pin_sha,

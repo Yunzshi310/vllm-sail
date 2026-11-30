@@ -1139,33 +1139,39 @@ def _merge_commit_orders(
 ) -> list[str]:
     """Merge ``snap_order`` into ``base_order`` preserving all anchored relative positions."""
     clean_base: list[str] = []
+    seen_base: set[str] = set()
     for raw_b in base_order:
         sb = str(raw_b or "").strip()
-        if SHA1_RE.fullmatch(sb) and sb not in clean_base:
+        if SHA1_RE.fullmatch(sb) and sb not in seen_base:
             clean_base.append(sb)
+            seen_base.add(sb)
     clean_snap: list[str] = []
+    seen_snap: set[str] = set()
     for raw_s in snap_order:
         ss = str(raw_s or "").strip()
-        if SHA1_RE.fullmatch(ss) and ss not in clean_snap:
+        if SHA1_RE.fullmatch(ss) and ss not in seen_snap:
             clean_snap.append(ss)
+            seen_snap.add(ss)
     if not clean_base:
         return clean_snap
     merged = list(clean_base)
+    merged_set = set(clean_base)
     for idx, item in enumerate(clean_snap):
-        if item in merged:
+        if item in merged_set:
             continue
         if idx > 0:
             prev_item = clean_snap[idx - 1]
             merged.insert(merged.index(prev_item) + 1, item)
         else:
             next_anchor = next(
-                (later for later in clean_snap[1:] if later in merged),
+                (later for later in clean_snap[1:] if later in merged_set),
                 None,
             )
             if next_anchor is not None:
                 merged.insert(merged.index(next_anchor), item)
             else:
                 merged.insert(0, item)
+        merged_set.add(item)
     return merged
 
 
@@ -1536,6 +1542,7 @@ def _sanitize_cursor(
             raise ValueError(f"invalid rc_branch_states status: {br_st!r}")
         br_clean = raw_branch.strip()
         hist: list[str] = []
+        hist_seen: set[str] = set()
         raw_hist_val = raw_entry.get("green_history")
         if raw_hist_val is not None:
             if not isinstance(raw_hist_val, list):
@@ -1546,9 +1553,11 @@ def _sanitize_cursor(
                         f"rc_branch_states.green_history[{idx}] must be a 40-character lowercase hex SHA"
                     )
                 s = _require_sha1(item, f"rc_branch_states.green_history[{idx}]")
-                if s not in hist:
+                if s not in hist_seen:
                     hist.append(s)
+                    hist_seen.add(s)
         revoked_list: list[str] = []
+        revoked_seen: set[str] = set()
         raw_rev_val = raw_entry.get("revoked_shas")
         if raw_rev_val is not None:
             if not isinstance(raw_rev_val, list):
@@ -1559,9 +1568,11 @@ def _sanitize_cursor(
                         f"rc_branch_states.revoked_shas[{idx}] must be a 40-character lowercase hex SHA"
                     )
                 rs = _require_sha1(item, f"rc_branch_states.revoked_shas[{idx}]")
-                if rs not in revoked_list:
+                if rs not in revoked_seen:
                     revoked_list.append(rs)
+                    revoked_seen.add(rs)
         superseded_list: list[str] = []
+        superseded_seen: set[str] = set()
         raw_sup_val = raw_entry.get("superseded_shas")
         if raw_sup_val is not None:
             if not isinstance(raw_sup_val, list):
@@ -1572,8 +1583,9 @@ def _sanitize_cursor(
                         f"rc_branch_states.superseded_shas[{idx}] must be a 40-character lowercase hex SHA"
                     )
                 ss = _require_sha1(item, f"rc_branch_states.superseded_shas[{idx}]")
-                if ss not in superseded_list:
+                if ss not in superseded_seen:
                     superseded_list.append(ss)
+                    superseded_seen.add(ss)
         raw_green = raw_entry.get("last_green_sha")
         if raw_green is not None and raw_green != "":
             if not isinstance(raw_green, str):
@@ -1581,17 +1593,19 @@ def _sanitize_cursor(
                     "rc_branch_states.last_green_sha must be a 40-character lowercase hex SHA"
                 )
             green_clean = _require_sha1(raw_green, "rc_branch_states.last_green_sha")
-            if green_clean not in hist:
+            if green_clean not in hist_seen:
                 hist.insert(0, green_clean)
-        if br_st == "pass" and br_sha not in hist:
+                hist_seen.add(green_clean)
+        if br_st == "pass" and br_sha not in hist_seen:
             hist.insert(0, br_sha)
+            hist_seen.add(br_sha)
         entry_clean: dict[str, Any] = {"sha": br_sha, "status": br_st}
         if hist:
             entry_clean["last_green_sha"] = hist[0]
             entry_clean["green_history"] = hist
         if revoked_list:
             entry_clean["revoked_shas"] = revoked_list
-            kept_sup = [s for s in superseded_list if s in revoked_list]
+            kept_sup = [s for s in superseded_list if s in revoked_seen]
             if kept_sup:
                 entry_clean["superseded_shas"] = kept_sup
         clean_branch_states[br_clean] = entry_clean
@@ -1610,14 +1624,16 @@ def _sanitize_cursor(
     def _record_bad_sha(
         bad_map: dict[str, str], order_list: list[str], bad_sha: str, st: str
     ) -> None:
-        if bad_sha not in order_list:
+        if bad_sha not in bad_map:
             order_list.append(bad_sha)
-        if st == "fail" or bad_sha not in bad_map:
             bad_map[bad_sha] = "fail" if st == "fail" else "infra_error"
+        elif st == "fail":
+            bad_map[bad_sha] = "fail"
 
-    def _snap_add(target_snap: list[str], cand: str) -> None:
-        if SHA1_RE.fullmatch(cand) and cand not in target_snap:
+    def _snap_add(target_snap: list[str], target_seen: set[str], cand: str) -> None:
+        if SHA1_RE.fullmatch(cand) and cand not in target_seen:
             target_snap.append(cand)
+            target_seen.add(cand)
 
     pre_strip_line_snapshots: dict[str, list[str]] = {}
     for maj, minr in sorted(all_rc_lines):
@@ -1625,20 +1641,21 @@ def _sanitize_cursor(
         l_key = f"v{maj}.{minr}.0"
         b_ent = clean_branch_states.get(b_key)
         snap: list[str] = []
+        snap_seen: set[str] = set()
         if isinstance(b_ent, dict):
             sup_pre = set(b_ent.get("superseded_shas") or ())
             if b_ent["status"] != "pass" and b_ent["sha"] not in sup_pre:
-                _snap_add(snap, b_ent["sha"])
+                _snap_add(snap, snap_seen, b_ent["sha"])
             raw_gh = list(b_ent.get("green_history") or ())
             if raw_gh:
-                _snap_add(snap, raw_gh[0])
+                _snap_add(snap, snap_seen, raw_gh[0])
             for s_sup in b_ent.get("superseded_shas") or ():
-                _snap_add(snap, s_sup)
+                _snap_add(snap, snap_seen, s_sup)
             for s_rev in b_ent.get("revoked_shas") or ():
-                _snap_add(snap, s_rev)
+                _snap_add(snap, snap_seen, s_rev)
             for s_gh in raw_gh[1:]:
-                _snap_add(snap, s_gh)
-            _snap_add(snap, b_ent["sha"])
+                _snap_add(snap, snap_seen, s_gh)
+            _snap_add(snap, snap_seen, b_ent["sha"])
         line_tags_pre: list[tuple[int, str]] = []
         for t_name, t_ent in clean_rc_states.items():
             tm = RC_TAG_RE.fullmatch(t_name)
@@ -1646,7 +1663,7 @@ def _sanitize_cursor(
                 line_tags_pre.append((int(tm.group(3)), t_ent["sha"]))
         line_tags_pre.sort(key=lambda item: item[0], reverse=True)
         for _, t_sha in line_tags_pre:
-            _snap_add(snap, t_sha)
+            _snap_add(snap, snap_seen, t_sha)
         if snap:
             pre_strip_line_snapshots[l_key] = snap
 
@@ -1668,9 +1685,8 @@ def _sanitize_cursor(
                 _record_bad_sha(bad_by_sha, bad_order, t_ent["sha"], t_ent["status"])
         if isinstance(b_ent, dict):
             for rs in b_ent.get("revoked_shas") or ():
-                if rs not in bad_order:
-                    bad_order.append(rs)
                 if rs not in bad_by_sha:
+                    bad_order.append(rs)
                     bad_by_sha[rs] = "fail"
         if not bad_by_sha:
             continue
@@ -1747,14 +1763,16 @@ def _sanitize_cursor(
             raise ValueError("rc_line_revoked_shas entry must be a list")
         lk_clean = raw_line_k.strip()
         lv_clean: list[str] = []
+        lv_seen: set[str] = set()
         for idx, item in enumerate(raw_line_v):
             if not isinstance(item, str):
                 raise ValueError(
                     f"rc_line_revoked_shas[{lk_clean!r}][{idx}] must be a 40-character lowercase hex SHA"
                 )
             s = _require_sha1(item, f"rc_line_revoked_shas[{lk_clean!r}][{idx}]")
-            if s not in lv_clean:
+            if s not in lv_seen:
                 lv_clean.append(s)
+                lv_seen.add(s)
         if lv_clean:
             clean_rc_line_revs[lk_clean] = lv_clean
 
@@ -1775,18 +1793,22 @@ def _sanitize_cursor(
             raise ValueError("rc_line_commit_order entry must be a list")
         ok_clean = raw_ord_k.strip()
         ov_clean: list[str] = []
+        ov_seen: set[str] = set()
         for idx, item in enumerate(raw_ord_v):
             if not isinstance(item, str):
                 raise ValueError(
                     f"rc_line_commit_order[{ok_clean!r}][{idx}] must be a 40-character lowercase hex SHA"
                 )
             s = _require_sha1(item, f"rc_line_commit_order[{ok_clean!r}][{idx}]")
-            if s not in ov_clean:
+            if s not in ov_seen:
                 ov_clean.append(s)
+                ov_seen.add(s)
         snap_list = list(pre_strip_line_snapshots.get(ok_clean) or [])
+        snap_seen_ord = set(snap_list)
         for rev_s in clean_rc_line_revs.get(ok_clean) or ():
-            if rev_s not in snap_list:
+            if rev_s not in snap_seen_ord:
                 snap_list.append(rev_s)
+                snap_seen_ord.add(rev_s)
         merged_line_order = _merge_commit_orders(ov_clean, snap_list)
         if merged_line_order:
             clean_rc_line_order[ok_clean] = merged_line_order
@@ -1861,14 +1883,16 @@ def _sanitize_cursor(
     if not isinstance(raw_shared_failed, list):
         raise ValueError("shared_cpu_failed_shas must be a list")
     clean_shared_failed: list[str] = []
+    sf_seen: set[str] = set()
     for idx, item in enumerate(raw_shared_failed):
         if not isinstance(item, str):
             raise ValueError(
                 f"shared_cpu_failed_shas[{idx}] must be a 40-character lowercase hex SHA"
             )
         sf_sha = _require_sha1(item, f"shared_cpu_failed_shas[{idx}]")
-        if sf_sha not in clean_shared_failed:
+        if sf_sha not in sf_seen:
             clean_shared_failed.append(sf_sha)
+            sf_seen.add(sf_sha)
 
     raw_fps = cursor.get("patch_fingerprints")
     if raw_fps is None:
@@ -2704,14 +2728,17 @@ def advance_cursor(
         def _prior_revoked_list(br_key: str) -> list[str]:
             prior = updated["rc_branch_states"].get(br_key) or {}
             out: list[str] = []
+            seen: set[str] = set()
             for item in prior.get("revoked_shas") or ():
                 s = str(item or "").strip()
-                if SHA1_RE.fullmatch(s) and s not in out:
+                if SHA1_RE.fullmatch(s) and s not in seen:
                     out.append(s)
+                    seen.add(s)
             if prior.get("status") not in (None, "pass"):
                 ps = str(prior.get("sha") or "").strip()
-                if SHA1_RE.fullmatch(ps) and ps not in out:
+                if SHA1_RE.fullmatch(ps) and ps not in seen:
                     out.insert(0, ps)
+                    seen.add(ps)
             return out
 
         def _revoke_line_sha(maj: int, minr: int, bad_sha: str, bad_st: str) -> None:
@@ -2804,11 +2831,13 @@ def advance_cursor(
                 if SHA1_RE.fullmatch(str(s or "").strip())
             ]
             seed_snap: list[str] = []
+            seed_seen: set[str] = set()
 
             def _seed_add(cand: str) -> None:
                 c = cand.strip()
-                if SHA1_RE.fullmatch(c) and c not in seed_snap:
+                if SHA1_RE.fullmatch(c) and c not in seed_seen:
                     seed_snap.append(c)
+                    seed_seen.add(c)
 
             prior_br = updated["rc_branch_states"].get(br_k) or {}
             prior_sup = [
@@ -2816,6 +2845,7 @@ def advance_cursor(
                 for x in (prior_br.get("superseded_shas") or ())
                 if SHA1_RE.fullmatch(str(x or "").strip())
             ]
+            prior_sup_set = set(prior_sup)
             prior_greens = _seed_branch_green_history(
                 br_k, maj, minr, exclude_tag=exclude_tag
             )
@@ -2824,7 +2854,7 @@ def advance_cursor(
                 "pass",
             ):
                 ps_bad = str(prior_br.get("sha") or "").strip()
-                if ps_bad and ps_bad not in prior_sup:
+                if ps_bad and ps_bad not in prior_sup_set:
                     _seed_add(ps_bad)
             if prior_greens:
                 _seed_add(prior_greens[0])
