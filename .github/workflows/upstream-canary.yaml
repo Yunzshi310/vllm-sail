@@ -700,6 +700,7 @@ jobs:
           wheels="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-wheels.XXXXXX")"
           artifacts="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-artifacts.XXXXXX")"
           bisect_dir="$(mktemp -d "${RUNNER_TEMP}/ppu-probe-bisect.XXXXXX")"
+          owned_containers="$(mktemp "${RUNNER_TEMP}/ppu-probe-containers.XXXXXX")"
           source_rel=".ppu-probe-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           source="${GITHUB_WORKSPACE}/${source_rel}"
           {
@@ -707,10 +708,14 @@ jobs:
             printf 'wheels=%s\n' "$wheels"
             printf 'artifacts=%s\n' "$artifacts"
             printf 'bisect_dir=%s\n' "$bisect_dir"
+            printf 'owned_containers=%s\n' "$owned_containers"
             printf 'source_rel=%s\n' "$source_rel"
             printf 'source=%s\n' "$source"
           } >> "$GITHUB_OUTPUT"
-          printf 'GIT_CONFIG_GLOBAL=%s\n' "$config" >> "$GITHUB_ENV"
+          {
+            printf 'GIT_CONFIG_GLOBAL=%s\n' "$config"
+            printf 'PPU_CI_OWNED_CONTAINERS_FILE=%s\n' "$owned_containers"
+          } >> "$GITHUB_ENV"
 
       - name: Check out vLLM SAIL
         uses: actions/checkout@v4
@@ -849,13 +854,112 @@ jobs:
           ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
+          OWNED_CONTAINERS_FILE: ${{ steps.runtime.outputs.owned_containers }}
         run: |
+          run_id="${GITHUB_RUN_ID:-}"
+          run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+          own_prefix=""
+          if [[ "${run_id}" =~ ^[A-Za-z0-9_.-]+$ && "${run_attempt}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+            own_prefix="vllm-sail-${run_id}-${run_attempt}-"
+          fi
+
+          targets=()
+          add_target() {
+            local candidate="${1:-}"
+            local existing
+            [[ -n "${candidate}" ]] || return 0
+            for existing in "${targets[@]+"${targets[@]}"}"; do
+              if [[ "${existing}" == "${candidate}" ]]; then
+                return 0
+              fi
+            done
+            targets+=("${candidate}")
+          }
+
+          read_host_ledger() {
+            local file="${1:-}"
+            local line tok
+            [[ -n "${file}" && ! -L "${file}" && -f "${file}" ]] || return 0
+            while IFS= read -r line || [[ -n "${line}" ]]; do
+              tok="$(printf '%s' "${line}" | tr -d '[:space:]')"
+              [[ -n "${tok}" ]] || continue
+              if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ ]]; then
+                add_target "${tok}"
+              elif [[ -n "${own_prefix}" ]]; then
+                if [[ "${tok}" == "${own_prefix}"* && "${tok}" =~ ^vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
+                  add_target "${tok}"
+                elif [[ "${tok}" == "cid-${own_prefix}"* && "${tok}" =~ ^cid-vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
+                  add_target "${tok}"
+                fi
+              elif [[ "${tok}" =~ ^(cid-)?vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
+                add_target "${tok}"
+              fi
+            done < "${file}"
+          }
+
+          read_mounted_cid_file() {
+            local file="${1:-}"
+            local tok inspect_out
+            [[ -n "${file}" && ! -L "${file}" && -f "${file}" ]] || return 0
+            tok="$(tr -d '[:space:]' < "${file}" 2>/dev/null || true)"
+            [[ -n "${tok}" ]] || return 0
+            if [[ -n "${own_prefix}" && "${tok}" == "cid-${own_prefix}"* && "${tok}" =~ ^cid-vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
+              add_target "${tok}"
+              return 0
+            fi
+            if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ && -n "${own_prefix}" ]]; then
+              inspect_out="$(docker inspect --format '{{index .Config.Labels "io.vllm-sail.run-id"}}:{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{.Name}}' "${tok}" 2>/dev/null || true)"
+              if [[ "${inspect_out}" == "${run_id}:${run_attempt}:"* || "${inspect_out}" == *":/${own_prefix}"* ]]; then
+                add_target "${tok}"
+              fi
+            fi
+          }
+
+          read_host_ledger "${OWNED_CONTAINERS_FILE:-}"
+          if [[ -n "${BISECT_DIR:-}" ]]; then
+            read_host_ledger "${BISECT_DIR}/owned-containers.txt"
+          fi
+          if [[ -n "${ARTIFACT_DIR:-}" ]]; then
+            read_mounted_cid_file "${ARTIFACT_DIR}/container-id.txt"
+          fi
+          if [[ -n "${BISECT_DIR:-}" && -d "${BISECT_DIR}" ]]; then
+            for cid_file in "${BISECT_DIR}"/art.*/container-id.txt; do
+              read_mounted_cid_file "${cid_file}"
+            done
+          fi
+
+          if [[ -n "${own_prefix}" ]]; then
+            add_target "${own_prefix}recipe-sanity"
+            if ps_by_label="$(docker ps -aq --filter "label=io.vllm-sail.run-id=${run_id}" --filter "label=io.vllm-sail.run-attempt=${run_attempt}" 2>/dev/null)"; then
+              while IFS= read -r cid || [[ -n "${cid}" ]]; do
+                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
+                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
+                  add_target "${cid}"
+                fi
+              done <<< "${ps_by_label}"
+            fi
+            if ps_by_name="$(docker ps -aq --filter "name=^/${own_prefix}" 2>/dev/null)"; then
+              while IFS= read -r cid || [[ -n "${cid}" ]]; do
+                cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
+                if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
+                  add_target "${cid}"
+                fi
+              done <<< "${ps_by_name}"
+            fi
+          fi
+
+          for target in "${targets[@]+"${targets[@]}"}"; do
+            docker stop --time=2 "${target}" >/dev/null 2>&1 || true
+            docker rm --force "${target}" >/dev/null 2>&1 || true
+          done
+
           if ! rm -rf \
             "${WHEELS_DIR:-}" \
             "${ARTIFACT_DIR:-}" \
             "${BISECT_DIR:-}" \
             "${SOURCE_DIR:-}" \
-            "${GIT_CONFIG_TEMP:-}" 2>/dev/null; then
+            "${GIT_CONFIG_TEMP:-}" \
+            "${OWNED_CONTAINERS_FILE:-}" 2>/dev/null; then
             uid="$(id -u)"
             gid="$(id -g)"
             for dir in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}"; do
@@ -873,7 +977,8 @@ jobs:
               "${ARTIFACT_DIR:-}" \
               "${BISECT_DIR:-}" \
               "${SOURCE_DIR:-}" \
-              "${GIT_CONFIG_TEMP:-}"
+              "${GIT_CONFIG_TEMP:-}" \
+              "${OWNED_CONTAINERS_FILE:-}"
           fi
 
   rc-pin-ut:

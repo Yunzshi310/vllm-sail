@@ -28,9 +28,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -7496,6 +7498,65 @@ def _cleanup_dir_with_docker_fallback(
 DEFAULT_PPU_SMOKE_TIMEOUT_SEC = 3900
 
 
+class _ProbeSignalTermination(BaseException):
+    """Raised on SIGTERM so probe container cleanup executes before exit."""
+
+
+def _owned_container_ledgers(bisect_dir: Path) -> list[Path]:
+    ledgers: list[Path] = []
+    env_ledger = os.environ.get("PPU_CI_OWNED_CONTAINERS_FILE", "").strip()
+    if env_ledger:
+        ledgers.append(Path(env_ledger))
+    fallback = bisect_dir / "owned-containers.txt"
+    if fallback not in ledgers:
+        ledgers.append(fallback)
+    return ledgers
+
+
+def _record_owned_container(ledgers: Sequence[Path], token: str) -> None:
+    entry = token.strip()
+    if not entry:
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    for ledger in ledgers:
+        try:
+            if ledger.is_symlink():
+                continue
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(ledger, flags, 0o600)
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.write(fd, (entry + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+
+def _prune_owned_container(ledgers: Sequence[Path], tokens: Sequence[str]) -> None:
+    drop = {t.strip() for t in tokens if t and t.strip()}
+    if not drop:
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    for ledger in ledgers:
+        try:
+            if ledger.is_symlink() or not ledger.is_file():
+                continue
+            existing = ledger.read_text(encoding="utf-8").splitlines()
+            kept = [
+                line for line in existing if line.strip() and line.strip() not in drop
+            ]
+            payload = ("\n".join(kept) + "\n") if kept else ""
+            fd = os.open(ledger, flags, 0o600)
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+        except OSError:
+            continue
+
+
 def _force_remove_docker_container(
     container_name: str, cid_file: Path | None = None
 ) -> None:
@@ -7540,7 +7601,7 @@ def run_ppu_bisect_probe(
     python_exe: str = sys.executable,
     timeout_sec: int = 1800,
     smoke_timeout_sec: int | float | None = None,
-    terminate_grace_sec: float = 20.0,
+    terminate_grace_sec: float = 5.0,
 ) -> int:
     """Build candidate vLLM wheel (with Rust artifacts) in container and run 1-card smoke."""
     cand = _require_sha1(candidate_sha, "candidate_sha")
@@ -7560,8 +7621,19 @@ def run_ppu_bisect_probe(
         f"vllm-sail-{run_id}-{run_attempt}-bisect-build-{os.getpid()}-{cand[:12]}"
     )
     smoke_container = f"vllm-sail-{run_id}-{run_attempt}-recipe-sanity"
+    owned_ledgers = _owned_container_ledgers(bisect_dir)
     build_interrupted = False
     smoke_interrupted = False
+    prev_sigterm_handler: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        prev_sigterm_handler = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(signum: int, _frame: Any) -> None:
+            raise _ProbeSignalTermination(f"received signal {signum}")
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
 
     uid = os.getuid()
     gid = os.getgid()
@@ -7680,6 +7752,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         for whl in sail_whls:
             shutil.copy2(whl, cand_wheels / "vllm-sail" / whl.name)
 
+        _record_owned_container(owned_ledgers, build_container)
         docker_proc = subprocess.Popen(
             [
                 "docker",
@@ -7687,6 +7760,14 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 "--rm",
                 "--name",
                 build_container,
+                "--label",
+                "io.vllm-sail.managed=true",
+                "--label",
+                f"io.vllm-sail.run-id={run_id}",
+                "--label",
+                f"io.vllm-sail.run-attempt={run_attempt}",
+                "--label",
+                "io.vllm-sail.mode=bisect-build",
                 "--runtime=runc",
                 "--env",
                 "NVIDIA_VISIBLE_DEVICES=void",
@@ -7733,6 +7814,10 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                     pass
                 docker_proc.communicate()
             raise
+        if docker_proc.returncode < 0 or docker_proc.returncode >= 128:
+            build_interrupted = True
+        else:
+            _prune_owned_container(owned_ledgers, (build_container,))
         if docker_proc.returncode != 0:
             is_infra = _is_infra_process_failure(
                 docker_proc.returncode, docker_stderr, docker_stdout
@@ -7775,11 +7860,13 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         rt_env["PPU_CI_WHEELS_DIR"] = str(cand_wheels)
         rt_env["PPU_CI_ARTIFACT_DIR"] = str(cand_art)
         rt_env["PPU_CI_EXPECTED_VLLM_COMMIT"] = cand
+        rt_env["PPU_CI_OWNED_CONTAINERS_FILE"] = str(owned_ledgers[0])
         if cand != pin:
             rt_env["PPU_CI_CANDIDATE_UPSTREAM_COMMIT"] = cand
         else:
             rt_env.pop("PPU_CI_CANDIDATE_UPSTREAM_COMMIT", None)
 
+        _record_owned_container(owned_ledgers, smoke_container)
         smoke_proc = subprocess.Popen(
             [
                 "bash",
@@ -7817,6 +7904,10 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                         pass
                     smoke_proc.communicate()
             raise
+        if smoke_proc.returncode < 0 or smoke_proc.returncode >= 128:
+            smoke_interrupted = True
+        else:
+            _prune_owned_container(owned_ledgers, (smoke_container,))
         if smoke_proc.returncode == 0:
             _write_probe_result(
                 output_json,
@@ -7845,6 +7936,8 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             is_public_plugin_interface=False,
         )
         return 1
+    except _ProbeSignalTermination:
+        return 143
     except subprocess.TimeoutExpired:
         if build_interrupted and not smoke_interrupted:
             _write_probe_result(
@@ -7864,6 +7957,11 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             )
         return 2
     finally:
+        if installed_sigterm:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm_handler)
+            except ValueError:
+                pass
         if build_interrupted:
             _force_remove_docker_container(build_container)
         if smoke_interrupted:

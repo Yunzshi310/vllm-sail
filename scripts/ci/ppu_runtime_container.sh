@@ -98,7 +98,9 @@ flock -n 9 || { echo "Another vLLM SAIL PPU job is active on this runner" >&2; e
 
 uid=$(id -u)
 gid=$(id -g)
-prefix="vllm-sail-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${mode}"
+run_id_tag="${GITHUB_RUN_ID:-local}"
+run_attempt_tag="${GITHUB_RUN_ATTEMPT:-1}"
+prefix="vllm-sail-${run_id_tag}-${run_attempt_tag}-${mode}"
 container=""
 image_id=""
 cleanup() {
@@ -158,6 +160,10 @@ visible_csv=$(IFS=,; echo "${visible[*]}")
 
 create=(
     docker create --name "${container}" --runtime=runc
+    --label "io.vllm-sail.managed=true"
+    --label "io.vllm-sail.run-id=${run_id_tag}"
+    --label "io.vllm-sail.run-attempt=${run_attempt_tag}"
+    --label "io.vllm-sail.mode=${mode}"
     --ipc=host --network=host
     --mount "type=bind,source=${source_dir},target=/source,readonly"
     --mount "type=bind,source=${artifact_dir},target=/artifacts"
@@ -459,7 +465,16 @@ case "${mode}" in
         ;;
 esac
 
+if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
+    (umask 077; printf '%s\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") 9>&- || true
+fi
 "${create[@]}" 9>&- >"${artifact_dir}/container-id.txt"
+if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
+    created_cid=$(tr -d '[:space:]' < "${artifact_dir}/container-id.txt" 2>/dev/null || true)
+    if [[ -n "${created_cid}" ]]; then
+        (umask 077; printf '%s\n' "${created_cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") 9>&- || true
+    fi
+fi
 if [[ "${mode}" == "recipe-sanity" ]]; then
     (umask 077; docker start --attach "${container}" 9>&- >"${artifact_dir}/runtime.log" 2>&1)
 else
