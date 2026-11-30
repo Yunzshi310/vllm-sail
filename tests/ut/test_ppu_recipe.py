@@ -8152,22 +8152,32 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
     kimi_doc = yaml.safe_load(
         (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
     )
-    noop_eval = copy.deepcopy(kimi_doc)
-    noop_eval["presets"] = {"eval_longctx": {"hardware": "zhenwu_m890", "args": []}}
-    with pytest.raises(
-        ppu_recipe.ValidationError,
-        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
-    ):
-        ppu_recipe.validate_serving_recipe_structure(noop_eval, context="noop_eval")
-    noop_eval_path = tmp_path / "noop_eval.yaml"
-    noop_eval_path.write_text(
-        yaml.safe_dump(noop_eval, sort_keys=False), encoding="utf-8"
-    )
-    with pytest.raises(
-        ppu_recipe.ValidationError,
-        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
-    ):
-        ppu_recipe.validate_paths([noop_eval_path], vllm_parser_mode="skip")
+    for slot_name in ("eval_longctx", "prefill_long"):
+        for equivalent_args in (
+            [],
+            ["--max-model-len", "16384"],
+            ["--cpu-distributed-timeout-seconds=3600"],
+        ):
+            noop_doc = copy.deepcopy(kimi_doc)
+            noop_doc["presets"] = {
+                slot_name: {"hardware": "zhenwu_m890", "args": equivalent_args}
+            }
+            with pytest.raises(
+                ppu_recipe.ValidationError,
+                match=rf"presets\.{slot_name}: no-op long-context preset.*variant baseline",
+            ):
+                ppu_recipe.validate_serving_recipe_structure(
+                    noop_doc, context=f"noop_{slot_name}"
+                )
+            noop_path = tmp_path / f"noop_{slot_name}.yaml"
+            noop_path.write_text(
+                yaml.safe_dump(noop_doc, sort_keys=False), encoding="utf-8"
+            )
+            with pytest.raises(
+                ppu_recipe.ValidationError,
+                match=rf"presets\.{slot_name}: no-op long-context preset.*variant baseline",
+            ):
+                ppu_recipe.validate_paths([noop_path], vllm_parser_mode="skip")
 
     m31_doc = yaml.safe_load(
         (RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml").read_text(
@@ -8211,17 +8221,47 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
     ):
         ppu_recipe.validate_paths([same_as_prefill_path], vllm_parser_mode="skip")
 
-    real_eval = copy.deepcopy(kimi_doc)
-    real_eval["presets"] = {
-        "eval_longctx": {
-            "hardware": "zhenwu_m890",
-            "args": ["--max-model-len", "131072"],
+    for valid_args in (
+        ["--max-model-len", "131072"],
+        ["--max-model-len=131072"],
+    ):
+        real_eval = copy.deepcopy(kimi_doc)
+        real_eval["presets"] = {
+            "eval_longctx": {
+                "hardware": "zhenwu_m890",
+                "args": valid_args,
+            }
         }
-    }
-    ppu_recipe.validate_serving_recipe_structure(real_eval, context="real_eval")
-    real_eval_path = tmp_path / "real_eval.yaml"
-    real_eval_path.write_text(
-        yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
+        ppu_recipe.validate_serving_recipe_structure(real_eval, context="real_eval")
+        real_eval_path = tmp_path / "real_eval.yaml"
+        real_eval_path.write_text(
+            yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
+        )
+        report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
+        assert report["checked_combinations"] == 2
+
+
+def test_diff_reports_historical_base_noop_long_context_deletions(
+    tmp_path: Path,
+) -> None:
+    kimi_doc = yaml.safe_load(
+        (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
     )
-    report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
-    assert report["checked_combinations"] == 2
+    base_doc = copy.deepcopy(kimi_doc)
+    base_doc["presets"] = {"eval_longctx": {"hardware": "zhenwu_m890", "args": []}}
+
+    base_root = tmp_path / "base"
+    head_root = tmp_path / "head"
+    rel_recipe = Path("tests/ppu/recipes/moonshotai/Kimi-K2.6.yaml")
+    for root_dir, doc in ((base_root, base_doc), (head_root, kimi_doc)):
+        target = root_dir / rel_recipe
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    diff_md = ppu_recipe.render_resolved_diff_markdown(
+        base_root=base_root, head_root=head_root
+    )
+    assert "invalid" not in diff_md
+    assert "Kimi-K2.6.yaml (default, zhenwu_m890, eval_longctx)" in diff_md
+    assert "`catalog` -> `—`" in diff_md
+    assert "Kimi-K2.6.yaml (default, zhenwu_m890, baseline)" not in diff_md
