@@ -5222,7 +5222,12 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
         for equivalent_args in (
             [],
             ["--max-model-len", "16384"],
+            ["--max-model-len", "16K"],
+            ["--max-model-len=16K"],
+            ["--max-model-len", "16.384k"],
             ["--cpu-distributed-timeout-seconds=3600"],
+            ["--cpu-distributed-timeout-seconds=03600"],
+            ["--gpu-memory-utilization", "0.90"],
         ):
             noop_doc = copy.deepcopy(kimi_doc)
             noop_doc["presets"] = {
@@ -5287,9 +5292,26 @@ def test_long_context_presets_reject_noop_and_accept_real_override(
     ):
         ppu_recipe.validate_paths([same_as_prefill_path], vllm_parser_mode="skip")
 
+    auto_alias = copy.deepcopy(dsv4_pro_doc)
+    auto_alias["presets"]["eval_longctx"] = {
+        "hardware": "zhenwu_m890",
+        "args": ["--max-model-len", "-1"],
+    }
+    auto_alias_path = tmp_path / "auto_alias.yaml"
+    auto_alias_path.write_text(
+        yaml.safe_dump(auto_alias, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
+    ):
+        ppu_recipe.validate_paths([auto_alias_path], vllm_parser_mode="skip")
+
     for valid_args in (
         ["--max-model-len", "131072"],
         ["--max-model-len=131072"],
+        ["--max-model-len", "128K"],
+        ["--max-model-len=128K"],
     ):
         real_eval = copy.deepcopy(kimi_doc)
         real_eval["presets"] = {
