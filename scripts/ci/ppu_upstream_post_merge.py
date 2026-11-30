@@ -27,6 +27,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -4537,6 +4538,46 @@ def _execute_vllm_worktree_build(
                     "VLLM_TARGET_DEVICE=empty",
                 )
 
+        cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
+        eff_idx = (
+            run_env.get("SAIL_PIP_INDEX_URL", "").strip()
+            or run_env.get("PIP_INDEX_URL", "").strip()
+        )
+        if mode == "cpu_empty_build" and cand_cuda_req.is_file() and eff_idx:
+            req_proc = subprocess.run(
+                [
+                    python_exe,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--index-url",
+                    eff_idx,
+                    "-r",
+                    str(cand_cuda_req),
+                ],
+                cwd=str(wt_dir),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if req_proc.returncode != 0:
+                phase, src, is_infra = _classify_install_failure(
+                    req_proc.returncode,
+                    req_proc.stderr,
+                    req_proc.stdout,
+                    mode=mode,
+                )
+                return (
+                    req_proc.returncode,
+                    phase,
+                    src,
+                    False,
+                    is_infra,
+                    "VLLM_TARGET_DEVICE=empty",
+                )
+
         has_build_rust = False
         if mode == "cpu_empty_build":
             build_rust_py = wt_dir / "tools" / "build_rust.py"
@@ -7260,44 +7301,6 @@ def run_cpu_bisect_probe(
                 return 2
             wt_added = True
 
-            cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
-            repo_cuda_req = vllm_repo / "requirements" / "build" / "cuda.txt"
-            if pip_index_url.strip() and cand_cuda_req.is_file():
-                req_changed = (
-                    not repo_cuda_req.is_file()
-                    or cand_cuda_req.read_bytes() != repo_cuda_req.read_bytes()
-                )
-                if req_changed:
-                    req_proc = subprocess.run(
-                        [
-                            python_exe,
-                            "-m",
-                            "pip",
-                            "install",
-                            "-q",
-                            "--index-url",
-                            pip_index_url.strip(),
-                            "-r",
-                            str(cand_cuda_req),
-                        ],
-                        cwd=str(wt_dir),
-                        env=base_env,
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_sec,
-                    )
-                    if req_proc.returncode != 0 and _is_infra_process_failure(
-                        req_proc.returncode, req_proc.stderr, req_proc.stdout
-                    ):
-                        _write_probe_result(
-                            output_json,
-                            status="infra_error",
-                            stage="wheel_build",
-                            target_signature="VLLM_TARGET_DEVICE=empty",
-                            is_public_plugin_interface=True,
-                        )
-                        return 2
-
             use_torch = wt_dir / "tools" / "use_existing_torch.py"
             if use_torch.is_file():
                 torch_proc = subprocess.run(
@@ -7311,6 +7314,38 @@ def run_cpu_bisect_probe(
                 if torch_proc.returncode != 0:
                     is_infra = _is_infra_process_failure(
                         torch_proc.returncode, torch_proc.stderr, torch_proc.stdout
+                    )
+                    _write_probe_result(
+                        output_json,
+                        status="infra_error" if is_infra else "fail",
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
+                        is_public_plugin_interface=True,
+                    )
+                    return 2 if is_infra else 1
+
+            cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
+            eff_idx = (
+                pip_index_url.strip()
+                or base_env.get("SAIL_PIP_INDEX_URL", "").strip()
+                or base_env.get("PIP_INDEX_URL", "").strip()
+            )
+            if cand_cuda_req.is_file():
+                req_cmd = [python_exe, "-m", "pip", "install", "-q"]
+                if eff_idx:
+                    req_cmd.extend(["--index-url", eff_idx])
+                req_cmd.extend(["-r", str(cand_cuda_req)])
+                req_proc = subprocess.run(
+                    req_cmd,
+                    cwd=str(wt_dir),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                if req_proc.returncode != 0:
+                    is_infra = _is_infra_process_failure(
+                        req_proc.returncode, req_proc.stderr, req_proc.stdout
                     )
                     _write_probe_result(
                         output_json,
@@ -7428,6 +7463,39 @@ def _cleanup_dir_with_docker_fallback(
         shutil.rmtree(target_dir, ignore_errors=True)
 
 
+DEFAULT_PPU_SMOKE_TIMEOUT_SEC = 3900
+
+
+def _force_remove_docker_container(
+    container_name: str, cid_file: Path | None = None
+) -> None:
+    targets: list[str] = []
+    if container_name.strip():
+        targets.append(container_name.strip())
+    if cid_file is not None and cid_file.is_file():
+        try:
+            cid = cid_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            cid = ""
+        if cid and cid not in targets:
+            targets.append(cid)
+    for target in targets:
+        subprocess.run(
+            ["docker", "stop", "--time=2", target],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        subprocess.run(
+            ["docker", "rm", "--force", target],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+
 def run_ppu_bisect_probe(
     *,
     vllm_repo: Path,
@@ -7441,10 +7509,30 @@ def run_ppu_bisect_probe(
     output_json: Path,
     python_exe: str = sys.executable,
     timeout_sec: int = 1800,
+    smoke_timeout_sec: int | float | None = None,
+    terminate_grace_sec: float = 20.0,
 ) -> int:
     """Build candidate vLLM wheel (with Rust artifacts) in container and run 1-card smoke."""
     cand = _require_sha1(candidate_sha, "candidate_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
+    eff_smoke_timeout = (
+        float(smoke_timeout_sec)
+        if smoke_timeout_sec is not None
+        else (
+            float(DEFAULT_PPU_SMOKE_TIMEOUT_SEC)
+            if float(timeout_sec) >= 1800.0
+            else float(timeout_sec)
+        )
+    )
+    run_id = os.environ.get("GITHUB_RUN_ID") or "local"
+    run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    build_container = (
+        f"vllm-sail-{run_id}-{run_attempt}-bisect-build-{os.getpid()}-{cand[:12]}"
+    )
+    smoke_container = f"vllm-sail-{run_id}-{run_attempt}-recipe-sanity"
+    build_interrupted = False
+    smoke_interrupted = False
+
     uid = os.getuid()
     gid = os.getgid()
     cand_wheels = Path(tempfile.mkdtemp(prefix="wheels.", dir=bisect_dir))
@@ -7490,9 +7578,6 @@ git -c safe.directory=/tmp/vllm-build -C /tmp/vllm-build checkout --quiet --deta
 cd /tmp/vllm-build
 
 python3 -m pip install -q -r /sail-ro/requirements/build.txt
-if [[ -f requirements/build/cuda.txt ]]; then
-  python3 -m pip install -q -r requirements/build/cuda.txt
-fi
 
 if ! command -v rustup >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -7518,7 +7603,12 @@ PY
   done
 fi
 
-python3 tools/use_existing_torch.py >/dev/null 2>&1 || true
+if [[ -f tools/use_existing_torch.py ]]; then
+  python3 tools/use_existing_torch.py
+fi
+if [[ -f requirements/build/cuda.txt ]]; then
+  python3 -m pip install -q -r requirements/build/cuda.txt
+fi
 
 jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4')"
 ((jobs > 16)) && jobs=16
@@ -7560,11 +7650,13 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         for whl in sail_whls:
             shutil.copy2(whl, cand_wheels / "vllm-sail" / whl.name)
 
-        docker_proc = subprocess.run(
+        docker_proc = subprocess.Popen(
             [
                 "docker",
                 "run",
                 "--rm",
+                "--name",
+                build_container,
                 "--runtime=runc",
                 "--env",
                 "NVIDIA_VISIBLE_DEVICES=void",
@@ -7589,13 +7681,31 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 "-ceu",
                 inner_script,
             ],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
+            start_new_session=True,
         )
+        try:
+            docker_stdout, docker_stderr = docker_proc.communicate(timeout=timeout_sec)
+        except BaseException:
+            build_interrupted = True
+            try:
+                os.killpg(docker_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                docker_proc.communicate(timeout=terminate_grace_sec)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(docker_proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                docker_proc.communicate()
+            raise
         if docker_proc.returncode != 0:
             is_infra = _is_infra_process_failure(
-                docker_proc.returncode, docker_proc.stderr, docker_proc.stdout
+                docker_proc.returncode, docker_stderr, docker_stdout
             )
             _write_probe_result(
                 output_json,
@@ -7640,17 +7750,43 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         else:
             rt_env.pop("PPU_CI_CANDIDATE_UPSTREAM_COMMIT", None)
 
-        smoke_proc = subprocess.run(
+        smoke_proc = subprocess.Popen(
             [
                 "bash",
                 str(sail_root / "scripts" / "ci" / "ppu_runtime_container.sh"),
                 "recipe-sanity",
             ],
             env=rt_env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_sec,
+            start_new_session=True,
         )
+        try:
+            smoke_stdout, smoke_stderr = smoke_proc.communicate(
+                timeout=eff_smoke_timeout
+            )
+        except BaseException:
+            smoke_interrupted = True
+            try:
+                os.killpg(smoke_proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                smoke_proc.communicate(timeout=terminate_grace_sec)
+            except subprocess.TimeoutExpired:
+                _force_remove_docker_container(
+                    smoke_container, cand_art / "container-id.txt"
+                )
+                try:
+                    smoke_proc.communicate(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(smoke_proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    smoke_proc.communicate()
+            raise
         if smoke_proc.returncode == 0:
             _write_probe_result(
                 output_json,
@@ -7661,7 +7797,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             )
             return 0
         if smoke_proc.returncode == 2 or _is_infra_process_failure(
-            smoke_proc.returncode, smoke_proc.stderr, smoke_proc.stdout
+            smoke_proc.returncode, smoke_stderr, smoke_stdout
         ):
             _write_probe_result(
                 output_json,
@@ -7680,15 +7816,30 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
         )
         return 1
     except subprocess.TimeoutExpired:
-        _write_probe_result(
-            output_json,
-            status="infra_error",
-            stage="ppu_probe_smoke",
-            target_signature="Qwen/Qwen3.8-27B",
-            is_public_plugin_interface=False,
-        )
+        if build_interrupted and not smoke_interrupted:
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+        else:
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="ppu_probe_smoke",
+                target_signature="Qwen/Qwen3.8-27B",
+                is_public_plugin_interface=False,
+            )
         return 2
     finally:
+        if build_interrupted:
+            _force_remove_docker_container(build_container)
+        if smoke_interrupted:
+            _force_remove_docker_container(
+                smoke_container, cand_art / "container-id.txt"
+            )
         _cleanup_dir_with_docker_fallback(
             cand_wheels, build_image=build_image, uid=uid, gid=gid
         )
@@ -7907,6 +8058,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_ppu_probe.add_argument("--output-json", type=Path, required=True)
     p_ppu_probe.add_argument("--timeout-sec", type=int, default=1800)
+    p_ppu_probe.add_argument("--smoke-timeout-sec", type=float, default=None)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -7947,6 +8099,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pip_index_url=args.pip_index_url,
             output_json=args.output_json,
             timeout_sec=args.timeout_sec,
+            smoke_timeout_sec=args.smoke_timeout_sec,
         )
 
     if args.command == "sanitize-build-manifest":

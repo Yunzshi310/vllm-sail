@@ -527,10 +527,7 @@ jobs:
               # shellcheck disable=SC1091
               source "${CARGO_HOME:-$HOME/.cargo}/env"
             fi
-            python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt || true
-            if [[ -f /tmp/vllm-src/requirements/build/cuda.txt ]]; then
-              python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r /tmp/vllm-src/requirements/build/cuda.txt || true
-            fi
+            python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             python3 scripts/ci/ppu_upstream_post_merge.py source-build-triage \
               --vllm-repo /tmp/vllm-src \
               --sail-root "$PWD" \
@@ -569,10 +566,7 @@ jobs:
           set -e
 
           if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
-            python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt || true
-            if [[ -f /tmp/vllm-src/requirements/build/cuda.txt ]]; then
-              python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r /tmp/vllm-src/requirements/build/cuda.txt || true
-            fi
+            python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
             # shellcheck disable=SC2016

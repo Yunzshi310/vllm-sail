@@ -8439,13 +8439,19 @@ def test_review_6082629234_daily_cursor_bounds_and_bisect_probes(
     assert "ghs_supersecret" not in str(exc_500.value)
 
     # 2. [P1 #2a] `cpu-fast-check` bisection uses isolated worktrees, preserves clean repo,
-    #    passes `--force-reinstall`, and captures PIP_CONSTRAINT / installs build deps.
+    #    passes `--force-reinstall`, strips Torch before installing `requirements/build/cuda.txt`,
+    #    and fails closed when CUDA build requirements cannot be satisfied.
     cpu_step = next(
         s["run"] for s in wf_jobs["cpu-fast-check"]["steps"] if s.get("id") == "check"
     )
     assert "--tags --depth=1 origin" in cpu_step
     assert "ppu_image_stack.py capture" in cpu_step
-    assert "requirements/build/cuda.txt" in cpu_step
+    assert "requirements/build.txt || true" not in cpu_step
+    assert "/tmp/vllm-src/requirements/build/cuda.txt" not in cpu_step
+    assert (
+        'python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt'
+        in cpu_step
+    )
     assert "cpu-bisect-probe" in cpu_step
 
     cpu_repo = tmp_path / "cpu-vllm"
@@ -8459,20 +8465,24 @@ def test_review_6082629234_daily_cursor_bounds_and_bisect_probes(
         "GIT_CONFIG_NOSYSTEM": "1",
     }
 
-    def _commit_cpu(req_text: str, *, oot_ok: bool, msg: str) -> str:
+    def _commit_cpu(
+        req_text: str, *, oot_ok: bool, msg: str, extra_cuda_req: str = ""
+    ) -> str:
         (cpu_repo / "requirements" / "build").mkdir(parents=True, exist_ok=True)
         (cpu_repo / "tools").mkdir(parents=True, exist_ok=True)
         (cpu_repo / "requirements" / "common.txt").write_text(
             req_text, encoding="utf-8"
         )
         (cpu_repo / "requirements" / "build" / "cuda.txt").write_text(
-            "ninja\n", encoding="utf-8"
+            "torch==99.0.0\nninja\n" + extra_cuda_req, encoding="utf-8"
         )
-        # Mutate tracked requirements/common.txt in place just like upstream use_existing_torch.py.
+        # Strip Torch pins in both common.txt and build/cuda.txt like upstream use_existing_torch.py.
         (cpu_repo / "tools" / "use_existing_torch.py").write_text(
             "from pathlib import Path\n"
-            "p = Path('requirements/common.txt')\n"
-            "p.write_text(p.read_text() + '# stripped torch\\n', encoding='utf-8')\n",
+            "for rel in ('requirements/common.txt', 'requirements/build/cuda.txt'):\n"
+            "    p = Path(rel)\n"
+            "    kept = [l for l in p.read_text().splitlines() if not l.lstrip().startswith('torch')]\n"
+            "    p.write_text('\\n'.join(kept) + '\\n# stripped torch\\n', encoding='utf-8')\n",
             encoding="utf-8",
         )
         (cpu_repo / "marker.txt").write_text(
@@ -8491,6 +8501,10 @@ def test_review_6082629234_daily_cursor_bounds_and_bisect_probes(
     cpu_b1 = _commit_cpu("torch==2.12\n", oot_ok=False, msg="bad1")
     cpu_r = _commit_cpu("torch==2.13\n", oot_ok=False, msg="red")
 
+    constraint_file = tmp_path / "image-constraints.txt"
+    constraint_file.write_text("torch==2.10.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(constraint_file))
+
     cpu_pin_file = tmp_path / "cpu-pin.commit"
     cpu_pin_file.write_text(cpu_pin + "\n", encoding="utf-8")
     pip_log = tmp_path / "pip-calls.log"
@@ -8499,6 +8513,16 @@ def test_review_6082629234_daily_cursor_bounds_and_bisect_probes(
         f"""#!/usr/bin/env bash
 set -euo pipefail
 if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  {sys.executable} - "$@" <<'PY'
+import pathlib, sys
+args = sys.argv[1:]
+for idx, tok in enumerate(args):
+    if tok == "-r" and idx + 1 < len(args):
+        content = pathlib.Path(args[idx + 1]).read_text(encoding="utf-8")
+        if "torch==" in content or "broken-cuda-dep==" in content:
+            sys.stderr.write("ERROR: Cannot install requirements due to conflicting dependencies: ResolutionImpossible\\n")
+            raise SystemExit(1)
+PY
   printf '%s\\n' "$*" >> "{pip_log}"
   exit 0
 fi
@@ -8508,7 +8532,10 @@ exec {sys.executable} "$@"
     )
     fake_cpu_py.chmod(0o755)
 
+    stub_cpu_calls: list[str] = []
+
     def _stub_cpu_check(**kwargs):
+        stub_cpu_calls.append(kwargs["target_sha"])
         marker = (Path(kwargs["vllm_src"]) / "marker.txt").read_text(encoding="utf-8")
         out = Path(kwargs["output_json"])
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -8535,6 +8562,7 @@ exec {sys.executable} "$@"
             sail_root=REPO_ROOT,
             candidate_sha=sha,
             verified_pin=cpu_pin,
+            pip_index_url="https://mirrors.example/simple",
             output_json=pjson,
             python_exe=str(fake_cpu_py),
         )
@@ -8563,7 +8591,9 @@ exec {sys.executable} "$@"
     assert res_cpu["bisect_status"] == "converged"
     assert res_cpu["first_failing_sha"] == cpu_b1
     assert res_cpu["last_good_sha"] == cpu_g
-    assert "--force-reinstall" in pip_log.read_text(encoding="utf-8")
+    pip_log_text = pip_log.read_text(encoding="utf-8")
+    assert "requirements/build/cuda.txt" in pip_log_text
+    assert "--force-reinstall" in pip_log_text
     assert (
         subprocess.check_output(
             ["git", "-C", str(cpu_repo), "status", "--porcelain"], text=True
@@ -8571,8 +8601,37 @@ exec {sys.executable} "$@"
         == ""
     )
 
-    # 3. [P1 #2b] `ppu-probe-smoke` builds Rust artifacts with hardened docker flags,
-    #    passes real `ppu_wheel_manifest.py create`, cleans up temp dirs, and catches missing vllm-rs.
+    # Counterexample: non-torch unsatisfied build dependency in cuda.txt must fail closed without calling cpu check.
+    cpu_bad_dep = _commit_cpu(
+        "torch==2.13\n",
+        oot_ok=True,
+        msg="bad-cuda-dep",
+        extra_cuda_req="broken-cuda-dep==0.0.1\n",
+    )
+    stub_calls_before = len(stub_cpu_calls)
+    bad_dep_json = tmp_path / "cpu-bad-dep.json"
+    bad_dep_rc = post_merge.run_cpu_bisect_probe(
+        vllm_repo=cpu_repo,
+        sail_root=REPO_ROOT,
+        candidate_sha=cpu_bad_dep,
+        verified_pin=cpu_pin,
+        pip_index_url="https://mirrors.example/simple",
+        output_json=bad_dep_json,
+        python_exe=str(fake_cpu_py),
+    )
+    assert bad_dep_rc == 1
+    bad_dep_data = json.loads(bad_dep_json.read_text(encoding="utf-8"))
+    assert bad_dep_data["status"] == "fail"
+    assert bad_dep_data["stage"] == "wheel_build"
+    assert len(stub_cpu_calls) == stub_calls_before
+
+    # 3. [P1 #2b] `ppu-probe-smoke` strips Torch before `cuda.txt`, builds Rust artifacts,
+    #    passes real `ppu_wheel_manifest.py create`, cleans up containers on SIGTERM/SIGKILL timeouts,
+    #    cleans up temp dirs, and catches missing vllm-rs.
+    monkeypatch.delenv("GITHUB_RUN_ID", raising=False)
+    monkeypatch.delenv("GITHUB_RUN_ATTEMPT", raising=False)
+    assert post_merge.DEFAULT_PPU_SMOKE_TIMEOUT_SEC >= 3900
+
     ppu_step = next(
         s["run"] for s in wf_jobs["ppu-probe-smoke"]["steps"] if s.get("id") == "smoke"
     )
@@ -8639,10 +8698,28 @@ exec {sys.executable} "$@"
             zf.writestr(f"vllm_sail/{mod}.cpython-312-x86_64-linux-gnu.so", b"\x7fELF")
 
     runtime_calls = tmp_path / "runtime-calls.log"
+    trap_ran = tmp_path / "trap-ran.marker"
+    live_containers_dir = tmp_path / "live-containers"
+    live_containers_dir.mkdir()
     (sail_stub / "scripts/ci/ppu_runtime_container.sh").write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
+container="vllm-sail-${{GITHUB_RUN_ID:-local}}-${{GITHUB_RUN_ATTEMPT:-1}}-$1"
+cleanup() {{
+  code=$?
+  trap - EXIT
+  set +e
+  touch "{trap_ran}"
+  docker stop --time=2 "$container" >/dev/null 2>&1 || true
+  docker rm --force "$container" >/dev/null 2>&1 || true
+  exit "$code"
+}}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 printf '%s %s\\n' "$1" "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" >> "{runtime_calls}"
+docker create --name "$container" dummy >"${{PPU_CI_ARTIFACT_DIR}}/container-id.txt"
+docker start --attach "$container"
 if [[ "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" == "{cpu_g}" ]]; then
   exit 0
 fi
@@ -8657,16 +8734,51 @@ exit 1
     fake_docker.parent.mkdir(parents=True)
     fake_docker.write_text(
         f"""#!/usr/bin/env python3
-import os, sys, zipfile
+import os, signal, sys, time, zipfile
 from pathlib import Path
 args = sys.argv[1:]
+sub = args[0]
+live_dir = Path("{live_containers_dir}")
 with open("{docker_calls}", "a", encoding="utf-8") as f:
     f.write(" ".join(args) + "\\n")
+
+if sub in ("stop", "rm"):
+    target = args[-1]
+    for marker in list(live_dir.iterdir()):
+        if marker.name == target or marker.read_text(encoding="utf-8").strip() == target:
+            marker.unlink(missing_ok=True)
+    raise SystemExit(0)
+
+if sub == "create":
+    idx = args.index("--name")
+    name = args[idx + 1]
+    cid = f"cid-{{name}}"
+    (live_dir / name).write_text(cid + "\\n", encoding="utf-8")
+    print(cid)
+    raise SystemExit(0)
+
+if sub == "start":
+    target = args[-1]
+    hang_mode = os.environ.get("TEST_RUNTIME_HANG_MODE", "none")
+    if hang_mode == "sigterm":
+        time.sleep(30)
+    elif hang_mode == "sigkill_only":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if not (live_dir / target).exists():
+                raise SystemExit(0)
+            time.sleep(0.05)
+    raise SystemExit(0)
+
+assert sub == "run", args
 assert "--runtime=runc" in args, args
 assert "NVIDIA_VISIBLE_DEVICES=void" in args, args
 script = args[-1]
 assert "tools/build_rust.py --release" in script, script
 assert "requirements/build/cuda.txt" in script, script
+assert script.index("tools/use_existing_torch.py") < script.index("requirements/build/cuda.txt"), script
+assert "use_existing_torch.py >/dev/null 2>&1 || true" not in script, script
 out_mount = next(a for a in args if a.endswith(":/out"))
 out_dir = Path(out_mount[:-5])
 out_dir.mkdir(parents=True, exist_ok=True)
@@ -8715,9 +8827,64 @@ with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") a
     assert res_ppu["bisect_status"] == "converged"
     assert res_ppu["first_failing_sha"] == cpu_b1
     assert res_ppu["last_good_sha"] == cpu_g
+    assert list(live_containers_dir.iterdir()) == []
     # Temp wheels.*/art.* dirs must be cleaned up on both pass and fail.
     assert not list(bisect_work.glob("wheels.*"))
     assert not list(bisect_work.glob("art.*"))
+
+    # Timeout counterexample 1: SIGTERM runs bash cleanup trap and cleans container.
+    trap_ran.unlink(missing_ok=True)
+    monkeypatch.setenv("TEST_RUNTIME_HANG_MODE", "sigterm")
+    to_sigterm_json = tmp_path / "ppu-probe-timeout-sigterm.json"
+    to_sigterm_rc = post_merge.run_ppu_bisect_probe(
+        vllm_repo=cpu_repo,
+        sail_root=sail_stub,
+        sail_wheels_dir=sail_wheels_dir,
+        bisect_dir=bisect_work,
+        candidate_sha=cpu_g,
+        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
+        verified_pin=cpu_pin,
+        output_json=to_sigterm_json,
+        python_exe=sys.executable,
+        smoke_timeout_sec=0.3,
+        terminate_grace_sec=2.0,
+    )
+    assert to_sigterm_rc == 2
+    assert json.loads(to_sigterm_json.read_text(encoding="utf-8")) == {
+        "is_public_plugin_interface": False,
+        "stage": "ppu_probe_smoke",
+        "status": "infra_error",
+        "target_signature": "Qwen/Qwen3.8-27B",
+    }
+    assert trap_ran.is_file()
+    assert list(live_containers_dir.iterdir()) == []
+    assert not list(bisect_work.glob("wheels.*"))
+    assert not list(bisect_work.glob("art.*"))
+
+    # Timeout counterexample 2: child ignoring SIGTERM falls back to explicit docker stop/rm.
+    monkeypatch.setenv("TEST_RUNTIME_HANG_MODE", "sigkill_only")
+    to_force_json = tmp_path / "ppu-probe-timeout-force.json"
+    to_force_rc = post_merge.run_ppu_bisect_probe(
+        vllm_repo=cpu_repo,
+        sail_root=sail_stub,
+        sail_wheels_dir=sail_wheels_dir,
+        bisect_dir=bisect_work,
+        candidate_sha=cpu_g,
+        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
+        verified_pin=cpu_pin,
+        output_json=to_force_json,
+        python_exe=sys.executable,
+        smoke_timeout_sec=0.2,
+        terminate_grace_sec=0.2,
+    )
+    assert to_force_rc == 2
+    assert list(live_containers_dir.iterdir()) == []
+    assert "rm --force vllm-sail-local-1-recipe-sanity" in docker_calls.read_text(
+        encoding="utf-8"
+    )
+    assert not list(bisect_work.glob("wheels.*"))
+    assert not list(bisect_work.glob("art.*"))
+    monkeypatch.delenv("TEST_RUNTIME_HANG_MODE", raising=False)
 
     # Negative control: missing vllm/vllm-rs fails cleanly as wheel_build without crashing.
     monkeypatch.setenv("TEST_OMIT_VLLM_RS", "1")
