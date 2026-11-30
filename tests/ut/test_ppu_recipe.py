@@ -1885,6 +1885,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
     assert "`glm-5.3-decode`" in fast_section
     assert "`glm-5.3-decode`" not in nightly_section
     for token in (
+        "— (baseline)",
         "`fp8_channel`",
         "`w8a8_int8`",
         "`decode_ep`",
@@ -1895,6 +1896,7 @@ def test_checked_in_recipe_matrix_doc_is_up_to_date() -> None:
         "`pd_disagg` (decode)",
     ):
         assert token in catalog_section
+    assert "`default` (baseline)" not in catalog_section
     legacy_section = actual.split("## Nightly CI — Remaining Legacy Accuracy Cases", 1)[
         1
     ]
@@ -5208,3 +5210,84 @@ def test_all_model_sanity_policies_match_committed_890p_goldens() -> None:
         assert accuracy_gate.check_generation_config(
             golden, stages["evalscope"]["generation"]
         ) == (True, None)
+
+
+def test_long_context_presets_reject_noop_and_accept_real_override(
+    tmp_path: Path,
+) -> None:
+    kimi_doc = yaml.safe_load(
+        (RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml").read_text(encoding="utf-8")
+    )
+    noop_eval = copy.deepcopy(kimi_doc)
+    noop_eval["presets"] = {"eval_longctx": {"hardware": "zhenwu_m890", "args": []}}
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
+    ):
+        ppu_recipe.validate_serving_recipe_structure(noop_eval, context="noop_eval")
+    noop_eval_path = tmp_path / "noop_eval.yaml"
+    noop_eval_path.write_text(
+        yaml.safe_dump(noop_eval, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.eval_longctx: no-op long-context preset.*variant baseline",
+    ):
+        ppu_recipe.validate_paths([noop_eval_path], vllm_parser_mode="skip")
+
+    m31_doc = yaml.safe_load(
+        (RECIPES_DIR / "MiniMaxAI" / "MiniMax-M3.1-Flash.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    noop_prefill_long = copy.deepcopy(m31_doc)
+    noop_prefill_long["presets"]["prefill_long"] = {
+        "hardware": "zhenwu_m890",
+        "args": [],
+    }
+    noop_prefill_long_path = tmp_path / "noop_prefill_long.yaml"
+    noop_prefill_long_path.write_text(
+        yaml.safe_dump(noop_prefill_long, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.prefill_long: no-op long-context preset",
+    ):
+        ppu_recipe.validate_paths([noop_prefill_long_path], vllm_parser_mode="skip")
+
+    dsv4_pro_doc = yaml.safe_load(
+        (RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    same_as_prefill = copy.deepcopy(dsv4_pro_doc)
+    same_as_prefill["presets"]["prefill"]["args"] = ["--max-num-seqs", "128"]
+    same_as_prefill["presets"]["prefill_long"] = {
+        "hardware": "zhenwu_m890",
+        "select": {"features": {"spec_decoding": False}},
+        "args": ["--max-num-seqs", "128"],
+    }
+    same_as_prefill_path = tmp_path / "same_as_prefill.yaml"
+    same_as_prefill_path.write_text(
+        yaml.safe_dump(same_as_prefill, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"presets\.prefill_long: no-op long-context preset.*preset 'prefill'",
+    ):
+        ppu_recipe.validate_paths([same_as_prefill_path], vllm_parser_mode="skip")
+
+    real_eval = copy.deepcopy(kimi_doc)
+    real_eval["presets"] = {
+        "eval_longctx": {
+            "hardware": "zhenwu_m890",
+            "args": ["--max-model-len", "131072"],
+        }
+    }
+    ppu_recipe.validate_serving_recipe_structure(real_eval, context="real_eval")
+    real_eval_path = tmp_path / "real_eval.yaml"
+    real_eval_path.write_text(
+        yaml.safe_dump(real_eval, sort_keys=False), encoding="utf-8"
+    )
+    report = ppu_recipe.validate_paths([real_eval_path], vllm_parser_mode="skip")
+    assert report["checked_combinations"] == 2

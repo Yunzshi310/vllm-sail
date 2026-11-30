@@ -174,6 +174,7 @@ ALLOWED_PRESET_SLOTS = frozenset(
         "tp8",
     }
 )
+LONG_CONTEXT_PRESET_SLOTS = frozenset({"eval_longctx", "prefill_long"})
 TOPOLOGY_PLACEHOLDERS: dict[str, tuple[str, Any]] = {
     "master_addr": ("127.0.0.1", "127.0.0.1"),
     "master_port": ("29500", 29500),
@@ -2630,6 +2631,41 @@ def _validate_flag_list(
                 )
 
 
+def _validate_non_noop_long_context_presets(
+    expanded_entries: Sequence[tuple[str, str | None, str, Mapping[str, Any]]],
+    *,
+    context: str,
+) -> None:
+    baseline_by_target: dict[tuple[str, str], tuple[list[str], dict[str, str]]] = {}
+    prefill_by_target: dict[tuple[str, str], tuple[list[str], dict[str, str]]] = {}
+    for vname, pname, target_hw, resolved in expanded_entries:
+        sig = (list(resolved["flags"]), dict(resolved["server_env"]))
+        if pname is None:
+            baseline_by_target[(vname, target_hw)] = sig
+        elif pname == "prefill":
+            prefill_by_target[(vname, target_hw)] = sig
+
+    for vname, pname, target_hw, resolved in expanded_entries:
+        if pname not in LONG_CONTEXT_PRESET_SLOTS:
+            continue
+        target = (vname, target_hw)
+        sig = (list(resolved["flags"]), dict(resolved["server_env"]))
+        if target in baseline_by_target and sig == baseline_by_target[target]:
+            raise ValidationError(
+                f"{context}.presets.{pname}: no-op long-context preset for "
+                f"variant={vname!r}, hardware={target_hw!r} resolves to the same "
+                f"(flags, server_env) as the variant baseline; declare {pname!r} "
+                "only when it adds actual long-context serving overrides"
+            )
+        if target in prefill_by_target and sig == prefill_by_target[target]:
+            raise ValidationError(
+                f"{context}.presets.{pname}: no-op long-context preset for "
+                f"variant={vname!r}, hardware={target_hw!r} resolves to the same "
+                f"(flags, server_env) as preset 'prefill'; declare {pname!r} "
+                "only when it adds actual long-context serving overrides"
+            )
+
+
 def validate_serving_recipe_structure(
     recipe: dict[str, Any],
     *,
@@ -3081,17 +3117,25 @@ def validate_serving_recipe_structure(
             raise ValidationError("; ".join(findings))
 
     if validate_expansions and ppu["framework"] == "vllm":
-        for vname, pname, target_hw in _iter_variant_preset_targets(
-            recipe, context=context
-        ):
-            _resolve_recipe_from_doc(
-                recipe,
-                recipe_label=context,
-                variant=vname,
-                hardware=target_hw,
-                preset=pname,
-                cache=None,
+        expanded_entries = [
+            (
+                vname,
+                pname,
+                target_hw,
+                _resolve_recipe_from_doc(
+                    recipe,
+                    recipe_label=context,
+                    variant=vname,
+                    hardware=target_hw,
+                    preset=pname,
+                    cache=None,
+                ),
             )
+            for vname, pname, target_hw in _iter_variant_preset_targets(
+                recipe, context=context
+            )
+        ]
+        _validate_non_noop_long_context_presets(expanded_entries, context=context)
 
 
 def validate_dataset_structure(dataset: dict[str, Any], *, context: str) -> None:
@@ -3539,6 +3583,19 @@ def iter_recipe_catalog_entries(
                 "hardware": target_hw,
                 "resolved": resolved,
             }
+        )
+    if rdoc.get("ppu", {}).get("framework") == "vllm":
+        _validate_non_noop_long_context_presets(
+            [
+                (
+                    item["variant"],
+                    item["preset"],
+                    item["hardware"],
+                    item["resolved"],
+                )
+                for item in entries
+            ],
+            context=str(recipe_path),
         )
     return entries
 
@@ -4105,9 +4162,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                 )
                 tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
                 preset_cell = (
-                    _md_code(preset_name)
-                    if preset_name is not None
-                    else f"{_md_code('default')} (baseline)"
+                    _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
                 catalog_rows.append(
                     [
