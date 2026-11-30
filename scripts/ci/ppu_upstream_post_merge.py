@@ -7502,6 +7502,12 @@ class _ProbeSignalTermination(BaseException):
     """Raised on SIGTERM so probe container cleanup executes before exit."""
 
 
+_SAFE_RUN_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_HEX_CID_RE = re.compile(r"^[0-9a-f]{12,64}$")
+_MOCK_CID_RE = re.compile(r"^cid-vllm-sail-[A-Za-z0-9_.-]+$")
+_ABSENT_CONTAINER_ERR_RE = re.compile(r"no such (?:container|object)", re.IGNORECASE)
+
+
 def _owned_container_ledgers(bisect_dir: Path) -> list[Path]:
     ledgers: list[Path] = []
     env_ledger = os.environ.get("PPU_CI_OWNED_CONTAINERS_FILE", "").strip()
@@ -7522,6 +7528,14 @@ def _record_owned_container(ledgers: Sequence[Path], token: str) -> None:
         try:
             if ledger.is_symlink():
                 continue
+            if ledger.is_file():
+                existing = {
+                    line.strip()
+                    for line in ledger.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                }
+                if entry in existing:
+                    continue
             ledger.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(ledger, flags, 0o600)
             try:
@@ -7557,19 +7571,103 @@ def _prune_owned_container(ledgers: Sequence[Path], tokens: Sequence[str]) -> No
             continue
 
 
+def _verify_cid_ownership(cid: str, *, run_id: str, run_attempt: str) -> bool:
+    if not (
+        _SAFE_RUN_TOKEN_RE.fullmatch(run_id)
+        and _SAFE_RUN_TOKEN_RE.fullmatch(run_attempt)
+    ):
+        return False
+    own_prefix = f"vllm-sail-{run_id}-{run_attempt}-"
+    if _MOCK_CID_RE.fullmatch(cid):
+        return cid.startswith(f"cid-{own_prefix}")
+    if _HEX_CID_RE.fullmatch(cid):
+        insp = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "--format",
+                '{{index .Config.Labels "io.vllm-sail.run-id"}}:'
+                '{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{.Name}}',
+                cid,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if insp.returncode != 0:
+            return False
+        info = insp.stdout.strip()
+        return info.startswith(f"{run_id}:{run_attempt}:") or (
+            f":/{own_prefix}" in info
+        )
+    return False
+
+
 def _force_remove_docker_container(
-    container_name: str, cid_file: Path | None = None
-) -> None:
+    container_name: str,
+    cid_file: Path | None = None,
+    *,
+    run_id: str = "",
+    run_attempt: str = "",
+    host_ledgers: Sequence[Path] = (),
+) -> bool:
+    eff_run_id = run_id or os.environ.get("GITHUB_RUN_ID") or "local"
+    eff_run_attempt = run_attempt or os.environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    own_prefix = (
+        f"vllm-sail-{eff_run_id}-{eff_run_attempt}-"
+        if (
+            _SAFE_RUN_TOKEN_RE.fullmatch(eff_run_id)
+            and _SAFE_RUN_TOKEN_RE.fullmatch(eff_run_attempt)
+        )
+        else ""
+    )
+
+    # Collect and verify all owned targets BEFORE stopping/removing any target so
+    # `docker inspect` on the hex CID runs while the container record still exists.
     targets: list[str] = []
-    if container_name.strip():
-        targets.append(container_name.strip())
-    if cid_file is not None and cid_file.is_file():
+    name_clean = container_name.strip()
+    if name_clean and (not own_prefix or name_clean.startswith(own_prefix)):
+        targets.append(name_clean)
+
+    if cid_file is not None and not cid_file.is_symlink() and cid_file.is_file():
         try:
             cid = cid_file.read_text(encoding="utf-8").strip()
         except OSError:
             cid = ""
-        if cid and cid not in targets:
+        if (
+            cid
+            and cid not in targets
+            and _verify_cid_ownership(
+                cid, run_id=eff_run_id, run_attempt=eff_run_attempt
+            )
+        ):
             targets.append(cid)
+
+    if cid_file is not None:
+        for ledger in host_ledgers:
+            try:
+                if ledger.is_symlink() or not ledger.is_file():
+                    continue
+                for raw_line in ledger.read_text(encoding="utf-8").splitlines():
+                    tok = raw_line.strip()
+                    if (
+                        not tok
+                        or tok in targets
+                        or not (
+                            _HEX_CID_RE.fullmatch(tok) or _MOCK_CID_RE.fullmatch(tok)
+                        )
+                    ):
+                        continue
+                    if _verify_cid_ownership(
+                        tok, run_id=eff_run_id, run_attempt=eff_run_attempt
+                    ):
+                        targets.append(tok)
+            except OSError:
+                continue
+
+    all_removed = True
+    removed_tokens: list[str] = []
     for target in targets:
         subprocess.run(
             ["docker", "stop", "--time=2", target],
@@ -7578,13 +7676,33 @@ def _force_remove_docker_container(
             timeout=15,
             check=False,
         )
-        subprocess.run(
+        rm_proc = subprocess.run(
             ["docker", "rm", "--force", target],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
+        rm_msg = f"{rm_proc.stdout}\n{rm_proc.stderr}"
+        if rm_proc.returncode == 0 or _ABSENT_CONTAINER_ERR_RE.search(rm_msg):
+            removed_tokens.append(target)
+            continue
+        insp_after = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Id}}", target],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        insp_msg = f"{insp_after.stdout}\n{insp_after.stderr}"
+        if insp_after.returncode != 0 and _ABSENT_CONTAINER_ERR_RE.search(insp_msg):
+            removed_tokens.append(target)
+            continue
+        all_removed = False
+
+    if removed_tokens and host_ledgers:
+        _prune_owned_container(host_ledgers, removed_tokens)
+    return all_removed
 
 
 def run_ppu_bisect_probe(
@@ -7624,6 +7742,8 @@ def run_ppu_bisect_probe(
     owned_ledgers = _owned_container_ledgers(bisect_dir)
     build_interrupted = False
     smoke_interrupted = False
+    result_rc: int | None = None
+    cleanup_failed = False
     prev_sigterm_handler: Any = None
     installed_sigterm = False
     if threading.current_thread() is threading.main_thread():
@@ -7816,7 +7936,7 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             raise
         if docker_proc.returncode < 0 or docker_proc.returncode >= 128:
             build_interrupted = True
-        else:
+        elif docker_proc.returncode == 0:
             _prune_owned_container(owned_ledgers, (build_container,))
         if docker_proc.returncode != 0:
             is_infra = _is_infra_process_failure(
@@ -7893,7 +8013,11 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 smoke_proc.communicate(timeout=terminate_grace_sec)
             except subprocess.TimeoutExpired:
                 _force_remove_docker_container(
-                    smoke_container, cand_art / "container-id.txt"
+                    smoke_container,
+                    cand_art / "container-id.txt",
+                    run_id=run_id,
+                    run_attempt=run_attempt,
+                    host_ledgers=owned_ledgers,
                 )
                 try:
                     smoke_proc.communicate(timeout=5.0)
@@ -7906,8 +8030,6 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
             raise
         if smoke_proc.returncode < 0 or smoke_proc.returncode >= 128:
             smoke_interrupted = True
-        else:
-            _prune_owned_container(owned_ledgers, (smoke_container,))
         if smoke_proc.returncode == 0:
             _write_probe_result(
                 output_json,
@@ -7916,8 +8038,8 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 target_signature="Qwen/Qwen3.8-27B",
                 is_public_plugin_interface=False,
             )
-            return 0
-        if smoke_proc.returncode == 2 or _is_infra_process_failure(
+            result_rc = 0
+        elif smoke_proc.returncode == 2 or _is_infra_process_failure(
             smoke_proc.returncode, smoke_stderr, smoke_stdout
         ):
             _write_probe_result(
@@ -7927,17 +8049,18 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 target_signature="Qwen/Qwen3.8-27B",
                 is_public_plugin_interface=False,
             )
-            return 2
-        _write_probe_result(
-            output_json,
-            status="fail",
-            stage="ppu_probe_smoke",
-            target_signature="Qwen/Qwen3.8-27B",
-            is_public_plugin_interface=False,
-        )
-        return 1
+            result_rc = 2
+        else:
+            _write_probe_result(
+                output_json,
+                status="fail",
+                stage="ppu_probe_smoke",
+                target_signature="Qwen/Qwen3.8-27B",
+                is_public_plugin_interface=False,
+            )
+            result_rc = 1
     except _ProbeSignalTermination:
-        return 143
+        result_rc = 143
     except subprocess.TimeoutExpired:
         if build_interrupted and not smoke_interrupted:
             _write_probe_result(
@@ -7955,25 +8078,50 @@ python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
                 target_signature="Qwen/Qwen3.8-27B",
                 is_public_plugin_interface=False,
             )
-        return 2
+        result_rc = 2
     finally:
         if installed_sigterm:
             try:
                 signal.signal(signal.SIGTERM, prev_sigterm_handler)
             except ValueError:
                 pass
-        if build_interrupted:
-            _force_remove_docker_container(build_container)
-        if smoke_interrupted:
-            _force_remove_docker_container(
-                smoke_container, cand_art / "container-id.txt"
-            )
+        if build_interrupted and not _force_remove_docker_container(
+            build_container,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            host_ledgers=owned_ledgers,
+        ):
+            cleanup_failed = True
+        if smoke_interrupted and not _force_remove_docker_container(
+            smoke_container,
+            cand_art / "container-id.txt",
+            run_id=run_id,
+            run_attempt=run_attempt,
+            host_ledgers=owned_ledgers,
+        ):
+            cleanup_failed = True
         _cleanup_dir_with_docker_fallback(
             cand_wheels, build_image=build_image, uid=uid, gid=gid
         )
         _cleanup_dir_with_docker_fallback(
             cand_art, build_image=build_image, uid=uid, gid=gid
         )
+    if cleanup_failed and result_rc is not None:
+        _write_probe_result(
+            output_json,
+            status="infra_error",
+            stage="wheel_build"
+            if build_interrupted and not smoke_interrupted
+            else "ppu_probe_smoke",
+            target_signature="VLLM_TARGET_DEVICE=empty"
+            if build_interrupted and not smoke_interrupted
+            else "Qwen/Qwen3.8-27B",
+            is_public_plugin_interface=False,
+        )
+        return 2
+    if result_rc is not None:
+        return result_rc
+    return 2
 
 
 # ---------------------------------------------------------------------------

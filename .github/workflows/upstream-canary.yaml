@@ -948,21 +948,67 @@ jobs:
             fi
           fi
 
-          for target in "${targets[@]+"${targets[@]}"}"; do
+          is_absent_error() {
+            printf '%s\n' "${1:-}" | grep -Eiq 'no such (container|object)'
+          }
+
+          reclaim_target() {
+            local target="${1:-}"
+            local rm_err=""
+            local insp_err=""
+            [[ -n "${target}" ]] || return 0
             docker stop --time=2 "${target}" >/dev/null 2>&1 || true
-            docker rm --force "${target}" >/dev/null 2>&1 || true
+            if rm_err="$(docker rm --force "${target}" 2>&1)"; then
+              return 0
+            fi
+            if is_absent_error "${rm_err}"; then
+              if docker inspect --format '{{.Id}}' "${target}" >/dev/null 2>&1; then
+                return 1
+              fi
+              return 0
+            fi
+            if insp_err="$(docker inspect --format '{{.Id}}' "${target}" 2>&1)"; then
+              return 1
+            fi
+            if is_absent_error "${insp_err}"; then
+              return 0
+            fi
+            return 1
+          }
+
+          failed_targets=()
+          for target in "${targets[@]+"${targets[@]}"}"; do
+            if ! reclaim_target "${target}"; then
+              failed_targets+=("${target}")
+            fi
           done
 
-          if ! rm -rf \
-            "${WHEELS_DIR:-}" \
-            "${ARTIFACT_DIR:-}" \
-            "${BISECT_DIR:-}" \
-            "${SOURCE_DIR:-}" \
-            "${GIT_CONFIG_TEMP:-}" \
-            "${OWNED_CONTAINERS_FILE:-}" 2>/dev/null; then
+          cleanup_dirs=(
+            "${WHEELS_DIR:-}"
+            "${ARTIFACT_DIR:-}"
+            "${SOURCE_DIR:-}"
+            "${GIT_CONFIG_TEMP:-}"
+          )
+          if [[ "${#failed_targets[@]}" -gt 0 ]]; then
+            if [[ -n "${OWNED_CONTAINERS_FILE:-}" && ! -L "${OWNED_CONTAINERS_FILE}" ]]; then
+              (umask 077; printf '%s\n' "${failed_targets[@]}" > "${OWNED_CONTAINERS_FILE}") || true
+              cleanup_dirs+=("${BISECT_DIR:-}")
+            elif [[ -n "${BISECT_DIR:-}" && -d "${BISECT_DIR}" && ! -L "${BISECT_DIR}/owned-containers.txt" ]]; then
+              (umask 077; printf '%s\n' "${failed_targets[@]}" > "${BISECT_DIR}/owned-containers.txt") || true
+            else
+              cleanup_dirs+=("${BISECT_DIR:-}")
+            fi
+          else
+            cleanup_dirs+=("${BISECT_DIR:-}" "${OWNED_CONTAINERS_FILE:-}")
+          fi
+
+          if ! rm -rf "${cleanup_dirs[@]}" 2>/dev/null; then
             uid="$(id -u)"
             gid="$(id -g)"
             for dir in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}"; do
+              if [[ "${#failed_targets[@]}" -gt 0 && -z "${OWNED_CONTAINERS_FILE:-}" && "${dir}" == "${BISECT_DIR:-}" ]]; then
+                continue
+              fi
               if [[ -n "${dir}" && -d "${dir}" ]]; then
                 docker run --rm --runtime=runc --network=none \
                   --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 \
@@ -972,13 +1018,16 @@ jobs:
                   -hR -- "${uid}:${gid}" /cleanup-target >/dev/null 2>&1 || true
               fi
             done
-            rm -rf \
-              "${WHEELS_DIR:-}" \
-              "${ARTIFACT_DIR:-}" \
-              "${BISECT_DIR:-}" \
-              "${SOURCE_DIR:-}" \
-              "${GIT_CONFIG_TEMP:-}" \
-              "${OWNED_CONTAINERS_FILE:-}"
+            if [[ "${#failed_targets[@]}" -gt 0 ]]; then
+              rm -rf "${cleanup_dirs[@]}" 2>/dev/null || true
+            else
+              rm -rf "${cleanup_dirs[@]}"
+            fi
+          fi
+
+          if [[ "${#failed_targets[@]}" -gt 0 ]]; then
+            printf 'Failed to confirm removal of owned PPU container(s): %s\n' "${failed_targets[*]}" >&2
+            exit 1
           fi
 
   rc-pin-ut:
