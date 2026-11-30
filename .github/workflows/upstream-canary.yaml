@@ -503,9 +503,17 @@ jobs:
           git -C /tmp/vllm-src remote add origin https://github.com/vllm-project/vllm.git
           git -C /tmp/vllm-src fetch --quiet --tags --depth=250 origin "${TARGET_SHA}"
           if [[ -n "${control_sha}" && "${control_sha}" != "${TARGET_SHA}" ]] && ! git -C /tmp/vllm-src cat-file -e "${control_sha}^{commit}" 2>/dev/null; then
-            git -C /tmp/vllm-src fetch --quiet --depth=1 origin "${control_sha}" || true
+            git -C /tmp/vllm-src fetch --quiet --tags --depth=1 origin "${control_sha}" || true
           fi
           git -C /tmp/vllm-src checkout --quiet --detach "${TARGET_SHA}"
+
+          if [[ -d "${PPU_SDK:-/usr/local/PPU_SDK}" ]]; then
+            export PIP_CONSTRAINT=/tmp/post-merge-cpu/image-constraints.txt
+            python3 scripts/ci/ppu_image_stack.py capture \
+              --sdk "${PPU_SDK:-/usr/local/PPU_SDK}" \
+              --output /tmp/post-merge-cpu/image-stack.json \
+              --constraints "${PIP_CONSTRAINT}" >/dev/null
+          fi
 
           if [[ "${BUILD_RESULT}" != "success" ]]; then
             export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
@@ -561,29 +569,26 @@ jobs:
           set -e
 
           if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
+            python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt || true
+            if [[ -f /tmp/vllm-src/requirements/build/cuda.txt ]]; then
+              python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r /tmp/vllm-src/requirements/build/cuda.txt || true
+            fi
             SAIL_ROOT="$PWD"
             export SAIL_ROOT
             # shellcheck disable=SC2016
             probe_cmd='
               set -euo pipefail
-              git -C /tmp/vllm-src checkout --quiet --detach "${CANDIDATE_SHA}"
-              (
-                cd /tmp/vllm-src
-                python3 tools/use_existing_torch.py >/dev/null 2>&1 || true
-                VLLM_TARGET_DEVICE=empty python3 -m pip install -q --no-build-isolation --no-deps . >/dev/null 2>&1
-              ) || {
-                printf "{\"status\":\"fail\",\"stage\":\"wheel_build\",\"target_signature\":\"VLLM_TARGET_DEVICE=empty\",\"is_public_plugin_interface\":true}\n" > "${PROBE_RESULT_JSON}"
-                exit 1
-              }
               base_arg=()
               if [[ -f /tmp/post-merge-cpu/prev-baseline.json ]]; then
                 base_arg=(--previous-baseline /tmp/post-merge-cpu/prev-baseline.json)
               fi
-              python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-check \
-                --vllm-src /tmp/vllm-src \
+              python3 "${SAIL_ROOT}/scripts/ci/ppu_upstream_post_merge.py" cpu-bisect-probe \
+                --vllm-repo /tmp/vllm-src \
                 --sail-root "${SAIL_ROOT}" \
-                --target-sha "${CANDIDATE_SHA}" \
+                --candidate-sha "${CANDIDATE_SHA}" \
+                --verified-pin-file "${SAIL_ROOT}/.github/vllm-main-verified.commit" \
                 "${base_arg[@]}" \
+                --pip-index-url "${SAIL_PIP_INDEX_URL}" \
                 --output-json "${PROBE_RESULT_JSON}"
             '
             python3 scripts/ci/ppu_upstream_post_merge.py bisect \
@@ -769,8 +774,8 @@ jobs:
           if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
             git init -q "${BISECT_DIR}/vllm-src"
             git -C "${BISECT_DIR}/vllm-src" remote add origin https://github.com/vllm-project/vllm.git
-            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --depth=250 origin "${TARGET_SHA}" || true
-            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --depth=1 origin "${control_sha}" || true
+            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --tags --depth=250 origin "${TARGET_SHA}" || true
+            git -C "${BISECT_DIR}/vllm-src" fetch --quiet --tags --depth=1 origin "${control_sha}" || true
             cursor_arg=()
             if [[ -f "${BISECT_DIR}/route-cursor/cursor.json" ]]; then
               cursor_arg=(--cursor-file "${BISECT_DIR}/route-cursor/cursor.json")
@@ -779,47 +784,15 @@ jobs:
             # shellcheck disable=SC2016
             probe_cmd='
               set -euo pipefail
-              cand_wheels="$(mktemp -d "${BISECT_DIR}/wheels.XXXXXX")"
-              cand_art="$(mktemp -d "${BISECT_DIR}/art.XXXXXX")"
-              mkdir -p "${cand_wheels}/vllm" "${cand_wheels}/vllm-sail"
-              cp "${PPU_CI_WHEELS_DIR}"/vllm-sail/*.whl "${cand_wheels}/vllm-sail/"
-              docker run --rm \
-                -v "${BISECT_DIR}/vllm-src:/vllm-ro:ro" \
-                -v "${cand_wheels}/vllm:/out" \
-                download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80 \
-                bash -ceu "
-                  cp -a /vllm-ro /tmp/vllm-build
-                  git -C /tmp/vllm-build checkout --quiet --detach ${CANDIDATE_SHA}
-                  cd /tmp/vllm-build
-                  python3 tools/use_existing_torch.py >/dev/null 2>&1 || true
-                  VLLM_TARGET_DEVICE=empty python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out . >/dev/null 2>&1
-                " || {
-                  rm -rf "${cand_wheels}" "${cand_art}"
-                  printf "{\"status\":\"fail\",\"stage\":\"wheel_build\",\"target_signature\":\"VLLM_TARGET_DEVICE=empty\",\"is_public_plugin_interface\":true}\n" > "${PROBE_RESULT_JSON}"
-                  exit 1
-                }
-              python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_wheel_manifest.py" create \
-                "${cand_wheels}" \
-                --sail-source "${PPU_CI_SOURCE_DIR}" \
-                --vllm-commit "${CANDIDATE_SHA}" >/dev/null
-
-              verified_pin="$(tr -d "[:space:]" < "${PPU_CI_SOURCE_DIR}/.github/vllm-main-verified.commit")"
-              export PPU_CI_WHEELS_DIR="${cand_wheels}"
-              export PPU_CI_ARTIFACT_DIR="${cand_art}"
-              export PPU_CI_EXPECTED_VLLM_COMMIT="${CANDIDATE_SHA}"
-              if [[ "${CANDIDATE_SHA}" != "${verified_pin}" ]]; then
-                export PPU_CI_CANDIDATE_UPSTREAM_COMMIT="${CANDIDATE_SHA}"
-              else
-                unset PPU_CI_CANDIDATE_UPSTREAM_COMMIT
-              fi
-              if bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" recipe-sanity >/dev/null 2>&1; then
-                printf "{\"status\":\"pass\",\"stage\":\"ppu_probe_smoke\",\"target_signature\":\"Qwen/Qwen3.8-27B\"}\n" > "${PROBE_RESULT_JSON}"
-                rm -rf "${cand_wheels}" "${cand_art}"
-                exit 0
-              fi
-              rm -rf "${cand_wheels}" "${cand_art}"
-              printf "{\"status\":\"fail\",\"stage\":\"ppu_probe_smoke\",\"target_signature\":\"Qwen/Qwen3.8-27B\",\"is_public_plugin_interface\":false}\n" > "${PROBE_RESULT_JSON}"
-              exit 1
+              python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" ppu-bisect-probe \
+                --vllm-repo "${BISECT_DIR}/vllm-src" \
+                --sail-root "${PPU_CI_SOURCE_DIR}" \
+                --sail-wheels-dir "${PPU_CI_WHEELS_DIR}/vllm-sail" \
+                --bisect-dir "${BISECT_DIR}" \
+                --candidate-sha "${CANDIDATE_SHA}" \
+                --build-image "download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80" \
+                --verified-pin-file "${PPU_CI_SOURCE_DIR}/.github/vllm-main-verified.commit" \
+                --output-json "${PROBE_RESULT_JSON}"
             '
             python3 "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_upstream_post_merge.py" bisect \
               --vllm-repo "${BISECT_DIR}/vllm-src" \
@@ -883,12 +856,31 @@ jobs:
           BISECT_DIR: ${{ steps.runtime.outputs.bisect_dir }}
           SOURCE_DIR: ${{ steps.runtime.outputs.source }}
         run: |
-          rm -rf \
+          if ! rm -rf \
             "${WHEELS_DIR:-}" \
             "${ARTIFACT_DIR:-}" \
             "${BISECT_DIR:-}" \
             "${SOURCE_DIR:-}" \
-            "${GIT_CONFIG_TEMP:-}"
+            "${GIT_CONFIG_TEMP:-}" 2>/dev/null; then
+            uid="$(id -u)"
+            gid="$(id -g)"
+            for dir in "${WHEELS_DIR:-}" "${ARTIFACT_DIR:-}" "${BISECT_DIR:-}"; do
+              if [[ -n "${dir}" && -d "${dir}" ]]; then
+                docker run --rm --runtime=runc --network=none \
+                  --env NVIDIA_VISIBLE_DEVICES=void --user 0:0 \
+                  -v "${dir}:/cleanup-target" \
+                  --entrypoint chown \
+                  download.t-head.cn/docker_release/pytorch@sha256:a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80 \
+                  -hR -- "${uid}:${gid}" /cleanup-target >/dev/null 2>&1 || true
+              fi
+            done
+            rm -rf \
+              "${WHEELS_DIR:-}" \
+              "${ARTIFACT_DIR:-}" \
+              "${BISECT_DIR:-}" \
+              "${SOURCE_DIR:-}" \
+              "${GIT_CONFIG_TEMP:-}"
+          fi
 
   rc-pin-ut:
     name: RC PPU pin unit tests
@@ -1081,97 +1073,10 @@ jobs:
           printf 'sail_main_sha=%s\n' "${sail_main_sha}" >> "$GITHUB_OUTPUT"
 
           mkdir -p /tmp/daily-cursor
-          best_meta="$(python3 - <<'PY'
-          import json, os, time, urllib.request
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          token = os.environ["GH_TOKEN"]
-          cur_run = int(os.environ.get("CURRENT_RUN_ID") or "0")
-          cur_attempt = int(os.environ.get("CURRENT_RUN_ATTEMPT") or "1")
-
-          def api_get(path: str) -> dict:
-              url = f"https://api.github.com/repos/{repo}/{path}"
-              last_err = None
-              for attempt in range(1, 4):
-                  req = urllib.request.Request(
-                      url,
-                      headers={
-                          "Accept": "application/vnd.github+json",
-                          "Authorization": f"Bearer {token}",
-                          "X-GitHub-Api-Version": "2022-11-28",
-                      },
-                  )
-                  try:
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          return json.loads(resp.read().decode("utf-8"))
-                  except Exception as exc:
-                      last_err = exc
-                      if attempt < 3:
-                          time.sleep(0.2 * attempt)
-              raise RuntimeError(f"GitHub API {path} failed: {last_err}")
-
-          def is_better(cand: dict, best: dict | None) -> bool:
-              if best is None:
-                  return True
-              if cand["run_id"] == best["run_id"] and cand["attempt"] != best["attempt"]:
-                  return cand["attempt"] > best["attempt"]
-              if cand["created_at"] != best["created_at"]:
-                  return cand["created_at"] > best["created_at"]
-              if cand["id"] != best["id"]:
-                  return cand["id"] > best["id"]
-              if cand["run_id"] != best["run_id"]:
-                  return cand["run_id"] > best["run_id"]
-              return cand["attempt"] > best["attempt"]
-
-          best = None
-          for status in ("in_progress", "completed"):
-              page = 1
-              while True:
-                  data = api_get(
-                      f"actions/workflows/upstream-canary.yaml/runs?branch=main&status={status}&per_page=100&page={page}"
-                  )
-                  runs = data.get("workflow_runs") or []
-                  if not runs:
-                      break
-                  for run in runs:
-                      rid = int(run.get("id") or 0)
-                      if not rid:
-                          continue
-                      if status == "in_progress" and rid != cur_run:
-                          continue
-                      if status == "completed" and rid == cur_run:
-                          continue
-                      art_page = 1
-                      while True:
-                          adata = api_get(f"actions/runs/{rid}/artifacts?per_page=100&page={art_page}")
-                          arts = adata.get("artifacts") or []
-                          for art in arts:
-                              name = str(art.get("name") or "")
-                              if art.get("expired") or not name.startswith("upstream-post-merge-cursor-"):
-                                  continue
-                              suffix = name.rsplit("-", 1)[-1]
-                              att = int(suffix) if suffix.isdigit() else 0
-                              if rid == cur_run and cur_attempt > 0 and att >= cur_attempt:
-                                  continue
-                              cand = {
-                                  "run_id": rid,
-                                  "name": name,
-                                  "id": int(art.get("id") or 0),
-                                  "attempt": att,
-                                  "created_at": str(art.get("created_at") or ""),
-                              }
-                              if is_better(cand, best):
-                                  best = cand
-                          if len(arts) < 100:
-                              break
-                          art_page += 1
-                  if status == "in_progress" or len(runs) < 100:
-                      break
-                  page += 1
-
-          print(json.dumps(best or {}))
-          PY
-          )"
+          best_meta="$(python3 scripts/ci/ppu_upstream_post_merge.py discover-cursor \
+            --repository "${GITHUB_REPOSITORY}" \
+            --current-run-id "${CURRENT_RUN_ID}" \
+            --current-run-attempt "${CURRENT_RUN_ATTEMPT}")"
 
           best_run_id="$(printf '%s' "${best_meta}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("run_id", ""))')"
           best_art_name="$(printf '%s' "${best_meta}" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("name", ""))')"

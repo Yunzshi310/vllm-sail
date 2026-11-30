@@ -23,16 +23,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
@@ -6976,6 +6979,724 @@ def run_source_only_build_triage(
         return out
 
 
+_CURSOR_ARTIFACT_PREFIX = "upstream-post-merge-cursor-"
+_MAX_RUN_CREATED_AGE_MS = 65 * 24 * 60 * 60 * 1000
+_MAX_RUN_UPDATED_AGE_MS = 32 * 24 * 60 * 60 * 1000
+
+
+def _parse_iso_ms(raw: Any) -> float:
+    if not isinstance(raw, str) or not raw.strip():
+        return math.nan
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp() * 1000.0
+    except ValueError:
+        return math.nan
+
+
+def _is_better_cursor(cand: dict[str, Any], best: dict[str, Any] | None) -> bool:
+    if best is None:
+        return True
+    if cand["run_id"] == best["run_id"] and cand["attempt"] != best["attempt"]:
+        return cand["attempt"] > best["attempt"]
+    cand_ms = cand["created_ms"]
+    best_ms = best["created_ms"]
+    if math.isfinite(cand_ms) and math.isfinite(best_ms) and cand_ms != best_ms:
+        return cand_ms > best_ms
+    if cand["id"] > 0 and best["id"] > 0 and cand["id"] != best["id"]:
+        return cand["id"] > best["id"]
+    if cand["run_id"] != best["run_id"]:
+        return cand["run_id"] > best["run_id"]
+    return cand["attempt"] > best["attempt"]
+
+
+def discover_latest_cursor_artifact(
+    *,
+    repository: str,
+    current_run_id: int = 0,
+    current_run_attempt: int = 1,
+    workflow_file: str = "upstream-canary.yaml",
+    branch: str = "main",
+    now_ms: float | None = None,
+    retry_base_s: float = 0.2,
+    api_get: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Find the globally newest non-expired cursor artifact within retention bounds."""
+    if api_get is None:
+        token = os.environ.get("GH_TOKEN", "").strip()
+        if not token:
+            raise RuntimeError("GH_TOKEN is required for cursor discovery")
+
+        def _github_get(path: str) -> dict[str, Any]:
+            url = f"https://api.github.com/repos/{repository}/{path}"
+            last_err = "unknown error"
+            for attempt in range(1, 4):
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "Authorization": f"Bearer {token}",
+                        "X-GitHub-Api-Version": "2022-11-28",
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    last_err = f"HTTP {exc.code}: {exc.reason}"
+                except (
+                    urllib.error.URLError,
+                    TimeoutError,
+                    OSError,
+                    ValueError,
+                ) as exc:
+                    last_err = type(exc).__name__
+                if attempt < 3 and retry_base_s > 0:
+                    time.sleep(retry_base_s * attempt)
+            raise RuntimeError(f"GitHub API {path} failed after 3 attempts: {last_err}")
+
+        fetch_api = _github_get
+    else:
+        fetch_api = api_get
+
+    ref_now_ms = time.time() * 1000.0 if now_ms is None else float(now_ms)
+    best: dict[str, Any] | None = None
+
+    def _scan_run_artifacts(run_id: int, max_exclusive_attempt: int = 0) -> None:
+        nonlocal best
+        art_page = 1
+        seen_arts = 0
+        while True:
+            adata = fetch_api(
+                f"actions/runs/{run_id}/artifacts?per_page=100&page={art_page}"
+            )
+            arts = adata.get("artifacts")
+            if not isinstance(arts, list):
+                arts = []
+            for art in arts:
+                if not isinstance(art, dict) or art.get("expired"):
+                    continue
+                name = art.get("name")
+                if not isinstance(name, str) or not name.startswith(
+                    _CURSOR_ARTIFACT_PREFIX
+                ):
+                    continue
+                suffix = name.rsplit("-", 1)[-1]
+                att = int(suffix) if suffix.isdigit() else 0
+                if max_exclusive_attempt > 0 and att >= max_exclusive_attempt:
+                    continue
+                created_at = str(art.get("created_at") or "")
+                cand = {
+                    "run_id": run_id,
+                    "name": name,
+                    "id": int(art.get("id") or 0),
+                    "attempt": att,
+                    "created_at": created_at,
+                    "created_ms": _parse_iso_ms(created_at),
+                }
+                if _is_better_cursor(cand, best):
+                    best = cand
+            seen_arts += len(arts)
+            total_arts = adata.get("total_count")
+            if len(arts) < 100 or (
+                isinstance(total_arts, int) and seen_arts >= total_arts
+            ):
+                break
+            art_page += 1
+
+    scanned_own_run = False
+    in_prog = fetch_api(
+        f"actions/workflows/{workflow_file}/runs"
+        f"?branch={branch}&status=in_progress&per_page=100&page=1"
+    )
+    in_prog_runs = in_prog.get("workflow_runs")
+    if isinstance(in_prog_runs, list) and current_run_id > 0:
+        self_active = next(
+            (
+                r
+                for r in in_prog_runs
+                if isinstance(r, dict) and r.get("id") == current_run_id
+            ),
+            None,
+        )
+        if self_active is not None:
+            scanned_own_run = True
+            _scan_run_artifacts(current_run_id, current_run_attempt)
+
+    page = 1
+    seen_runs = 0
+    reached_retention_horizon = False
+    while not reached_retention_horizon:
+        data = fetch_api(
+            f"actions/workflows/{workflow_file}/runs"
+            f"?branch={branch}&status=completed&per_page=100&page={page}"
+        )
+        runs = data.get("workflow_runs")
+        if not isinstance(runs, list) or not runs:
+            break
+        for run in runs:
+            if not isinstance(run, dict) or not isinstance(run.get("id"), int):
+                continue
+            rid = int(run["id"])
+            if current_run_id > 0 and rid == current_run_id:
+                if not scanned_own_run:
+                    scanned_own_run = True
+                    _scan_run_artifacts(rid, current_run_attempt)
+                continue
+            run_created_ms = _parse_iso_ms(run.get("created_at"))
+            run_updated_ms = _parse_iso_ms(run.get("updated_at"))
+            if (
+                math.isfinite(run_created_ms)
+                and ref_now_ms - run_created_ms > _MAX_RUN_CREATED_AGE_MS
+            ):
+                reached_retention_horizon = True
+                break
+            latest_touch_ms = (
+                run_updated_ms if math.isfinite(run_updated_ms) else run_created_ms
+            )
+            if (
+                math.isfinite(latest_touch_ms)
+                and ref_now_ms - latest_touch_ms > _MAX_RUN_UPDATED_AGE_MS
+            ):
+                continue
+            if (
+                best is not None
+                and math.isfinite(best["created_ms"])
+                and run.get("run_attempt") == 1
+                and math.isfinite(run_updated_ms)
+                and run_updated_ms + 60_000.0 < best["created_ms"]
+            ):
+                continue
+            _scan_run_artifacts(rid, 0)
+
+        seen_runs += len(runs)
+        total_runs = data.get("total_count")
+        if len(runs) < 100 or (isinstance(total_runs, int) and seen_runs >= total_runs):
+            break
+        page += 1
+
+    if best is None:
+        return {}
+    return {
+        "run_id": best["run_id"],
+        "name": best["name"],
+        "id": best["id"],
+        "attempt": best["attempt"],
+        "created_at": best["created_at"],
+    }
+
+
+def _write_probe_result(
+    output_json: Path,
+    *,
+    status: str,
+    stage: str,
+    target_signature: str,
+    is_public_plugin_interface: bool,
+) -> None:
+    payload = {
+        "status": status,
+        "stage": stage,
+        "target_signature": _sanitize_symbol(target_signature, "bisect_probe"),
+        "is_public_plugin_interface": bool(is_public_plugin_interface),
+    }
+    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    assert_zero_sensitive_leaks(text, staging_paths=[output_json])
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    output_json.write_text(text, encoding="utf-8")
+
+
+def run_cpu_bisect_probe(
+    *,
+    vllm_repo: Path,
+    sail_root: Path,
+    candidate_sha: str,
+    verified_pin: str,
+    previous_baseline: Path | None = None,
+    pip_index_url: str = "",
+    output_json: Path,
+    python_exe: str = sys.executable,
+    timeout_sec: int = 900,
+) -> int:
+    """Install and run SDK CPU fast check for ``candidate_sha`` in an isolated worktree."""
+    cand = _require_sha1(candidate_sha, "candidate_sha")
+    pin = _require_sha1(verified_pin, "verified_pin")
+    base_env = {
+        k: v for k, v in os.environ.items() if k not in _CLEAN_BUILD_ENV_DROP_KEYS
+    }
+    base_env["VLLM_TARGET_DEVICE"] = "empty"
+    base_env["VLLM_USE_RUST_FRONTEND"] = "0"
+
+    with tempfile.TemporaryDirectory(prefix="cpu-bisect-wt-") as td:
+        wt_dir = Path(td) / "vllm"
+        wt_added = False
+        try:
+            add_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(vllm_repo),
+                    "worktree",
+                    "add",
+                    "--quiet",
+                    "--detach",
+                    str(wt_dir),
+                    cand,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if add_proc.returncode != 0:
+                _write_probe_result(
+                    output_json,
+                    status="infra_error",
+                    stage="wheel_build",
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                    is_public_plugin_interface=True,
+                )
+                return 2
+            wt_added = True
+
+            cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
+            repo_cuda_req = vllm_repo / "requirements" / "build" / "cuda.txt"
+            if pip_index_url.strip() and cand_cuda_req.is_file():
+                req_changed = (
+                    not repo_cuda_req.is_file()
+                    or cand_cuda_req.read_bytes() != repo_cuda_req.read_bytes()
+                )
+                if req_changed:
+                    req_proc = subprocess.run(
+                        [
+                            python_exe,
+                            "-m",
+                            "pip",
+                            "install",
+                            "-q",
+                            "--index-url",
+                            pip_index_url.strip(),
+                            "-r",
+                            str(cand_cuda_req),
+                        ],
+                        cwd=str(wt_dir),
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                    )
+                    if req_proc.returncode != 0 and _is_infra_process_failure(
+                        req_proc.returncode, req_proc.stderr, req_proc.stdout
+                    ):
+                        _write_probe_result(
+                            output_json,
+                            status="infra_error",
+                            stage="wheel_build",
+                            target_signature="VLLM_TARGET_DEVICE=empty",
+                            is_public_plugin_interface=True,
+                        )
+                        return 2
+
+            use_torch = wt_dir / "tools" / "use_existing_torch.py"
+            if use_torch.is_file():
+                torch_proc = subprocess.run(
+                    [python_exe, str(use_torch)],
+                    cwd=str(wt_dir),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                if torch_proc.returncode != 0:
+                    is_infra = _is_infra_process_failure(
+                        torch_proc.returncode, torch_proc.stderr, torch_proc.stdout
+                    )
+                    _write_probe_result(
+                        output_json,
+                        status="infra_error" if is_infra else "fail",
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
+                        is_public_plugin_interface=True,
+                    )
+                    return 2 if is_infra else 1
+
+            install_proc = subprocess.run(
+                [
+                    python_exe,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--no-build-isolation",
+                    "--no-deps",
+                    "--force-reinstall",
+                    ".",
+                ],
+                cwd=str(wt_dir),
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            if install_proc.returncode != 0:
+                _phase, _src, is_infra = _classify_install_failure(
+                    install_proc.returncode,
+                    install_proc.stderr,
+                    install_proc.stdout,
+                    mode="cpu_empty_build",
+                )
+                _write_probe_result(
+                    output_json,
+                    status="infra_error" if is_infra else "fail",
+                    stage="wheel_build",
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                    is_public_plugin_interface=True,
+                )
+                return 2 if is_infra else 1
+
+            return run_sdk_cpu_fast_check(
+                vllm_src=wt_dir,
+                sail_root=sail_root,
+                target_sha=cand,
+                verified_pin=pin,
+                previous_baseline=previous_baseline,
+                output_json=output_json,
+                python_exe=python_exe,
+            )
+        except subprocess.TimeoutExpired:
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+            return 2
+        finally:
+            if wt_added:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(vllm_repo),
+                        "worktree",
+                        "remove",
+                        "--force",
+                        str(wt_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+
+
+def _cleanup_dir_with_docker_fallback(
+    target_dir: Path, *, build_image: str, uid: int, gid: int
+) -> None:
+    if not target_dir.exists():
+        return
+    try:
+        shutil.rmtree(target_dir)
+    except PermissionError:
+        subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--runtime=runc",
+                "--network=none",
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+                "--user",
+                "0:0",
+                "-v",
+                f"{target_dir}:/cleanup-target",
+                "--entrypoint",
+                "chown",
+                build_image,
+                "-hR",
+                "--",
+                f"{uid}:{gid}",
+                "/cleanup-target",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        shutil.rmtree(target_dir, ignore_errors=True)
+
+
+def run_ppu_bisect_probe(
+    *,
+    vllm_repo: Path,
+    sail_root: Path,
+    sail_wheels_dir: Path,
+    bisect_dir: Path,
+    candidate_sha: str,
+    build_image: str,
+    verified_pin: str,
+    pip_index_url: str = "https://mirrors.aliyun.com/pypi/simple/",
+    output_json: Path,
+    python_exe: str = sys.executable,
+    timeout_sec: int = 1800,
+) -> int:
+    """Build candidate vLLM wheel (with Rust artifacts) in container and run 1-card smoke."""
+    cand = _require_sha1(candidate_sha, "candidate_sha")
+    pin = _require_sha1(verified_pin, "verified_pin")
+    uid = os.getuid()
+    gid = os.getgid()
+    cand_wheels = Path(tempfile.mkdtemp(prefix="wheels.", dir=bisect_dir))
+    cand_art = Path(tempfile.mkdtemp(prefix="art.", dir=bisect_dir))
+    build_cache = bisect_dir / "build-cache"
+    (build_cache / "pip").mkdir(parents=True, exist_ok=True)
+    (build_cache / "cargo").mkdir(parents=True, exist_ok=True)
+    (build_cache / "rustup").mkdir(parents=True, exist_ok=True)
+
+    inner_script = r"""
+set -euo pipefail
+trap 'chown -hR "${HOST_UID}:${HOST_GID}" /out /cache 2>/dev/null || true' EXIT
+export PIP_CACHE_DIR=/cache/pip
+export CARGO_HOME=/cache/cargo
+export RUSTUP_HOME=/cache/rustup
+export PATH="/cache/cargo/bin:${PATH}"
+export RUSTUP_DIST_SERVER="${RUSTUP_DIST_SERVER:-https://rsproxy.cn}"
+export RUSTUP_UPDATE_ROOT="${RUSTUP_UPDATE_ROOT:-https://rsproxy.cn/rustup}"
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+
+if [[ -r /usr/local/PPU_SDK/envsetup.sh ]]; then
+  # shellcheck disable=SC1091
+  source /usr/local/PPU_SDK/envsetup.sh
+  export PPU_SDK=/usr/local/PPU_SDK
+fi
+
+unset VLLM_VERSION VLLM_VERSION_OVERRIDE
+unset SETUPTOOLS_SCM_PRETEND_VERSION SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM
+unset VLLM_USE_PRECOMPILED VLLM_USE_PRECOMPILED_RUST VLLM_PRECOMPILED_WHEEL_LOCATION
+export PIP_INDEX_URL="${SAIL_PIP_INDEX_URL}"
+export PIP_EXTRA_INDEX_URL=""
+
+if [[ -d "${PPU_SDK:-/usr/local/PPU_SDK}" && -f /sail-ro/scripts/ci/ppu_image_stack.py ]]; then
+  export PIP_CONSTRAINT=/tmp/image-constraints.txt
+  python3 /sail-ro/scripts/ci/ppu_image_stack.py capture \
+    --sdk "${PPU_SDK:-/usr/local/PPU_SDK}" \
+    --output /tmp/image-stack.json \
+    --constraints "${PIP_CONSTRAINT}" >/dev/null
+fi
+
+cp -r /vllm-ro /tmp/vllm-build
+git -c safe.directory=/tmp/vllm-build -C /tmp/vllm-build checkout --quiet --detach "${CANDIDATE_SHA}"
+cd /tmp/vllm-build
+
+python3 -m pip install -q -r /sail-ro/requirements/build.txt
+if [[ -f requirements/build/cuda.txt ]]; then
+  python3 -m pip install -q -r requirements/build/cuda.txt
+fi
+
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+fi
+if [[ -f rust-toolchain.toml ]]; then
+  RUSTUP_TOOLCHAIN="$(python3 - <<'PY'
+from pathlib import Path
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+print(tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])
+PY
+)"
+  export RUSTUP_TOOLCHAIN
+  for attempt in 1 2 3; do
+    if rustup toolchain install "${RUSTUP_TOOLCHAIN}" --profile minimal; then
+      break
+    fi
+    ((attempt < 3)) || exit 1
+    sleep "$((2 ** attempt))"
+  done
+fi
+
+python3 tools/use_existing_torch.py >/dev/null 2>&1 || true
+
+jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4')"
+((jobs > 16)) && jobs=16
+export MAX_JOBS="${jobs}" CARGO_BUILD_JOBS="${jobs}"
+export VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1
+
+if [[ -f tools/build_rust.py ]]; then
+  python3 tools/build_rust.py --release
+  python3 - <<'PY'
+import runpy
+from pathlib import Path
+binary = Path("vllm/vllm-rs")
+if not binary.is_file() or binary.stat().st_size == 0:
+    raise SystemExit("missing vllm/vllm-rs")
+declared = runpy.run_path("tools/build_rust.py")["rust_py_extension_module_names"]()
+for mod in declared:
+    hits = list(Path("vllm").glob(f"{mod}.*.so"))
+    if len(hits) != 1 or hits[0].stat().st_size == 0:
+        raise SystemExit(f"missing Rust extension {mod}")
+PY
+fi
+
+python3 -m pip wheel --no-build-isolation --no-deps --wheel-dir /out .
+""".strip()
+
+    try:
+        (cand_wheels / "vllm").mkdir(parents=True, exist_ok=True)
+        (cand_wheels / "vllm-sail").mkdir(parents=True, exist_ok=True)
+        sail_whls = sorted(sail_wheels_dir.glob("*.whl"))
+        if not sail_whls:
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+            return 2
+        for whl in sail_whls:
+            shutil.copy2(whl, cand_wheels / "vllm-sail" / whl.name)
+
+        docker_proc = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--runtime=runc",
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+                "-e",
+                f"HOST_UID={uid}",
+                "-e",
+                f"HOST_GID={gid}",
+                "-e",
+                f"CANDIDATE_SHA={cand}",
+                "-e",
+                f"SAIL_PIP_INDEX_URL={pip_index_url}",
+                "-v",
+                f"{vllm_repo}:/vllm-ro:ro",
+                "-v",
+                f"{sail_root}:/sail-ro:ro",
+                "-v",
+                f"{cand_wheels / 'vllm'}:/out",
+                "-v",
+                f"{build_cache}:/cache",
+                build_image,
+                "bash",
+                "-ceu",
+                inner_script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if docker_proc.returncode != 0:
+            is_infra = _is_infra_process_failure(
+                docker_proc.returncode, docker_proc.stderr, docker_proc.stdout
+            )
+            _write_probe_result(
+                output_json,
+                status="infra_error" if is_infra else "fail",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+            return 2 if is_infra else 1
+
+        manifest_proc = subprocess.run(
+            [
+                python_exe,
+                str(sail_root / "scripts" / "ci" / "ppu_wheel_manifest.py"),
+                "create",
+                str(cand_wheels),
+                "--sail-source",
+                str(sail_root),
+                "--vllm-commit",
+                cand,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if manifest_proc.returncode != 0:
+            _write_probe_result(
+                output_json,
+                status="fail",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+            return 1
+
+        rt_env = dict(os.environ)
+        rt_env["PPU_CI_WHEELS_DIR"] = str(cand_wheels)
+        rt_env["PPU_CI_ARTIFACT_DIR"] = str(cand_art)
+        rt_env["PPU_CI_EXPECTED_VLLM_COMMIT"] = cand
+        if cand != pin:
+            rt_env["PPU_CI_CANDIDATE_UPSTREAM_COMMIT"] = cand
+        else:
+            rt_env.pop("PPU_CI_CANDIDATE_UPSTREAM_COMMIT", None)
+
+        smoke_proc = subprocess.run(
+            [
+                "bash",
+                str(sail_root / "scripts" / "ci" / "ppu_runtime_container.sh"),
+                "recipe-sanity",
+            ],
+            env=rt_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if smoke_proc.returncode == 0:
+            _write_probe_result(
+                output_json,
+                status="pass",
+                stage="ppu_probe_smoke",
+                target_signature="Qwen/Qwen3.8-27B",
+                is_public_plugin_interface=False,
+            )
+            return 0
+        if smoke_proc.returncode == 2 or _is_infra_process_failure(
+            smoke_proc.returncode, smoke_proc.stderr, smoke_proc.stdout
+        ):
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="ppu_probe_smoke",
+                target_signature="Qwen/Qwen3.8-27B",
+                is_public_plugin_interface=False,
+            )
+            return 2
+        _write_probe_result(
+            output_json,
+            status="fail",
+            stage="ppu_probe_smoke",
+            target_signature="Qwen/Qwen3.8-27B",
+            is_public_plugin_interface=False,
+        )
+        return 1
+    except subprocess.TimeoutExpired:
+        _write_probe_result(
+            output_json,
+            status="infra_error",
+            stage="ppu_probe_smoke",
+            target_signature="Qwen/Qwen3.8-27B",
+            is_public_plugin_interface=False,
+        )
+        return 2
+    finally:
+        _cleanup_dir_with_docker_fallback(
+            cand_wheels, build_image=build_image, uid=uid, gid=gid
+        )
+        _cleanup_dir_with_docker_fallback(
+            cand_art, build_image=build_image, uid=uid, gid=gid
+        )
+
+
 # ---------------------------------------------------------------------------
 # 7. CLI Entrypoint
 # ---------------------------------------------------------------------------
@@ -7152,7 +7873,81 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_bman.add_argument("--input", dest="input_path", type=Path, default=None)
     p_bman.add_argument("--output", dest="output_path", type=Path, default=None)
 
+    p_disc = sub.add_parser("discover-cursor")
+    p_disc.add_argument("--repository", required=True)
+    p_disc.add_argument("--current-run-id", type=int, default=0)
+    p_disc.add_argument("--current-run-attempt", type=int, default=1)
+    p_disc.add_argument("--workflow-file", default="upstream-canary.yaml")
+    p_disc.add_argument("--branch", default="main")
+
+    p_cpu_probe = sub.add_parser("cpu-bisect-probe")
+    p_cpu_probe.add_argument("--vllm-repo", type=Path, required=True)
+    p_cpu_probe.add_argument("--sail-root", type=Path, default=REPO_ROOT)
+    p_cpu_probe.add_argument("--candidate-sha", required=True)
+    p_cpu_probe.add_argument(
+        "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
+    )
+    p_cpu_probe.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu_probe.add_argument("--pip-index-url", default="")
+    p_cpu_probe.add_argument("--output-json", type=Path, required=True)
+    p_cpu_probe.add_argument("--timeout-sec", type=int, default=900)
+
+    p_ppu_probe = sub.add_parser("ppu-bisect-probe")
+    p_ppu_probe.add_argument("--vllm-repo", type=Path, required=True)
+    p_ppu_probe.add_argument("--sail-root", type=Path, default=REPO_ROOT)
+    p_ppu_probe.add_argument("--sail-wheels-dir", type=Path, required=True)
+    p_ppu_probe.add_argument("--bisect-dir", type=Path, required=True)
+    p_ppu_probe.add_argument("--candidate-sha", required=True)
+    p_ppu_probe.add_argument("--build-image", required=True)
+    p_ppu_probe.add_argument(
+        "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
+    )
+    p_ppu_probe.add_argument(
+        "--pip-index-url", default="https://mirrors.aliyun.com/pypi/simple/"
+    )
+    p_ppu_probe.add_argument("--output-json", type=Path, required=True)
+    p_ppu_probe.add_argument("--timeout-sec", type=int, default=1800)
+
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.command == "discover-cursor":
+        found = discover_latest_cursor_artifact(
+            repository=args.repository,
+            current_run_id=args.current_run_id,
+            current_run_attempt=args.current_run_attempt,
+            workflow_file=args.workflow_file,
+            branch=args.branch,
+        )
+        print(json.dumps(found, sort_keys=True))
+        return 0
+
+    if args.command == "cpu-bisect-probe":
+        verified_pin = args.verified_pin_file.read_text(encoding="utf-8").strip()
+        return run_cpu_bisect_probe(
+            vllm_repo=args.vllm_repo,
+            sail_root=args.sail_root,
+            candidate_sha=args.candidate_sha,
+            verified_pin=verified_pin,
+            previous_baseline=args.previous_baseline,
+            pip_index_url=args.pip_index_url,
+            output_json=args.output_json,
+            timeout_sec=args.timeout_sec,
+        )
+
+    if args.command == "ppu-bisect-probe":
+        verified_pin = args.verified_pin_file.read_text(encoding="utf-8").strip()
+        return run_ppu_bisect_probe(
+            vllm_repo=args.vllm_repo,
+            sail_root=args.sail_root,
+            sail_wheels_dir=args.sail_wheels_dir,
+            bisect_dir=args.bisect_dir,
+            candidate_sha=args.candidate_sha,
+            build_image=args.build_image,
+            verified_pin=verified_pin,
+            pip_index_url=args.pip_index_url,
+            output_json=args.output_json,
+            timeout_sec=args.timeout_sec,
+        )
 
     if args.command == "sanitize-build-manifest":
         src = args.input_path or args.manifest

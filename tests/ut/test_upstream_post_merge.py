@@ -8177,3 +8177,565 @@ new AsyncFunction("github", "context", "require", p.script)(
         assert race_out["ok"] is False
         assert race_out["wroteBranch"] is False
         assert "heads/main advanced" in race_out["message"]
+
+
+def test_review_6082629234_daily_cursor_bounds_and_bisect_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions + controls for review #6082629234 P1s (daily cursor scan & bisect probes)."""
+    wf_raw = (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+        encoding="utf-8"
+    )
+    wf = yaml.safe_load(wf_raw)
+    wf_jobs = wf["jobs"]
+
+    # 1. [P1 #1] `daily-pin-bump` delegates bounded cursor discovery to `discover-cursor`.
+    daily_prep = next(
+        s["run"] for s in wf_jobs["daily-pin-bump"]["steps"] if s.get("id") == "prep"
+    )
+    assert "ppu_upstream_post_merge.py discover-cursor" in daily_prep
+    assert "actions/runs/{rid}/artifacts" not in daily_prep
+
+    now_ms = 1_795_800_000_000.0  # fixed reference timestamp
+
+    def _iso(delta_ms: float) -> str:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromtimestamp((now_ms + delta_ms) / 1000.0, tz=timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    day_ms = 24 * 60 * 60 * 1000.0
+    # 100 runs on page 1 + stale/skipped runs + late rerun at run 95; page 2 must NOT be fetched
+    # because total_count == 100, and >65d / >32d / attempt==1 older-than-best runs skip /artifacts.
+    page1_runs = [
+        # Own active run (attempt 2): only attempt < 2 allowed.
+        {
+            "id": 500,
+            "run_attempt": 2,
+            "created_at": _iso(-1 * 3600 * 1000),
+            "updated_at": _iso(-1 * 3600 * 1000),
+        },
+        # Older run 100 with attempt=2 late rerun (updated recently): MUST be scanned and win!
+        {
+            "id": 100,
+            "run_attempt": 2,
+            "created_at": _iso(-20 * day_ms),
+            "updated_at": _iso(-60 * 1000),
+        },
+        # Run 200 attempt=1 finished 2 days ago: MUST be skipped by early-skip (updated + 60s < best.created_at)
+        {
+            "id": 200,
+            "run_attempt": 1,
+            "created_at": _iso(-2 * day_ms),
+            "updated_at": _iso(-2 * day_ms),
+        },
+        # Run 300 untouched for 40 days (>32d): MUST be skipped by maxRunUpdatedAgeMs
+        {
+            "id": 300,
+            "run_attempt": 1,
+            "created_at": _iso(-40 * day_ms),
+            "updated_at": _iso(-40 * day_ms),
+        },
+        # Run 400 created 70 days ago (>65d): triggers horizon break immediately
+        {
+            "id": 400,
+            "run_attempt": 1,
+            "created_at": _iso(-70 * day_ms),
+            "updated_at": _iso(-70 * day_ms),
+        },
+    ]
+    # Pad to 100 entries on page 1 after run 400 (horizon break stops before scanning them)
+    for idx in range(95):
+        page1_runs.append(
+            {
+                "id": 1000 + idx,
+                "run_attempt": 1,
+                "created_at": _iso(-80 * day_ms),
+                "updated_at": _iso(-80 * day_ms),
+            }
+        )
+
+    artifacts_by_run = {
+        500: [
+            {
+                "id": 5001,
+                "name": "upstream-post-merge-cursor-500-1",
+                "created_at": _iso(-2 * 3600 * 1000),
+                "expired": False,
+            },
+            {
+                "id": 5002,
+                "name": "upstream-post-merge-cursor-500-2",
+                "created_at": _iso(-1000),
+                "expired": False,
+            },
+        ],
+        100: [
+            {
+                "id": 1001,
+                "name": "upstream-post-merge-cursor-100-1",
+                "created_at": _iso(-20 * day_ms),
+                "expired": False,
+            },
+            {
+                "id": 1002,
+                "name": "upstream-post-merge-cursor-100-2",
+                "created_at": _iso(-30 * 1000),
+                "expired": False,
+            },
+        ],
+        200: [
+            {
+                "id": 2001,
+                "name": "upstream-post-merge-cursor-200-1",
+                "created_at": _iso(-2 * day_ms),
+                "expired": False,
+            }
+        ],
+        300: [
+            {
+                "id": 3001,
+                "name": "upstream-post-merge-cursor-300-1",
+                "created_at": _iso(-40 * day_ms),
+                "expired": False,
+            }
+        ],
+        400: [
+            {
+                "id": 4001,
+                "name": "upstream-post-merge-cursor-400-1",
+                "created_at": _iso(-70 * day_ms),
+                "expired": False,
+            }
+        ],
+    }
+
+    calls: list[str] = []
+
+    def _fake_api(path: str) -> dict:
+        calls.append(path)
+        if "status=in_progress" in path:
+            assert "page=1" in path
+            return {
+                "total_count": 2,
+                "workflow_runs": [
+                    page1_runs[0],
+                    {"id": 501, "run_attempt": 1, "created_at": _iso(-1000)},
+                ],
+            }
+        if "status=completed" in path:
+            assert "page=1" in path, f"must not request page>=2: {path}"
+            return {"total_count": 100, "workflow_runs": page1_runs[1:]}
+        if "/artifacts" in path:
+            rid = int(path.split("/runs/")[1].split("/")[0])
+            assert rid in {500, 100}, f"unexpected artifact scan for run {rid}"
+            arts = artifacts_by_run[rid]
+            return {"total_count": len(arts), "artifacts": arts}
+        raise AssertionError(f"unexpected API path: {path}")
+
+    best = post_merge.discover_latest_cursor_artifact(
+        repository="vllm-project/vllm-sail",
+        current_run_id=500,
+        current_run_attempt=2,
+        now_ms=now_ms,
+        retry_base_s=0.0,
+        api_get=_fake_api,
+    )
+    assert best["run_id"] == 100
+    assert best["name"] == "upstream-post-merge-cursor-100-2"
+    assert sorted(
+        int(p.split("/runs/")[1].split("/")[0]) for p in calls if "/artifacts" in p
+    ) == [100, 500]
+
+    # Exact total_count=100 on completed page 1 (all recent, no 65d break) also stops before page=2.
+    recent_100 = [
+        {
+            "id": 700 + i,
+            "run_attempt": 1,
+            "created_at": _iso(-(i + 1) * 60 * 1000),
+            "updated_at": _iso(-(i + 1) * 60 * 1000),
+        }
+        for i in range(100)
+    ]
+
+    def _fake_api_exact_100(path: str) -> dict:
+        if "status=in_progress" in path:
+            return {"total_count": 0, "workflow_runs": []}
+        if "status=completed" in path:
+            assert "page=1" in path
+            return {"total_count": 100, "workflow_runs": recent_100}
+        if "/artifacts" in path:
+            rid = int(path.split("/runs/")[1].split("/")[0])
+            assert rid == 700
+            return {
+                "total_count": 1,
+                "artifacts": [
+                    {
+                        "id": 7001,
+                        "name": "upstream-post-merge-cursor-700-1",
+                        "created_at": _iso(-30 * 1000),
+                        "expired": False,
+                    }
+                ],
+            }
+        raise AssertionError(path)
+
+    best_100 = post_merge.discover_latest_cursor_artifact(
+        repository="vllm-project/vllm-sail",
+        now_ms=now_ms,
+        retry_base_s=0.0,
+        api_get=_fake_api_exact_100,
+    )
+    assert best_100["name"] == "upstream-post-merge-cursor-700-1"
+
+    # Transient 503 retry succeeds while persistent 500 fails closed without leaking GH_TOKEN.
+    attempts_seen = {"n": 0}
+    monkeypatch.setenv("GH_TOKEN", "ghs_supersecret_token_value_123456")
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._body
+
+    import urllib.error as url_err
+
+    def _flaky_urlopen(req, timeout=30):
+        attempts_seen["n"] += 1
+        if attempts_seen["n"] == 1:
+            raise url_err.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+        if "in_progress" in req.full_url:
+            return _FakeResp(b'{"total_count":0,"workflow_runs":[]}')
+        return _FakeResp(b'{"total_count":0,"workflow_runs":[]}')
+
+    monkeypatch.setattr(post_merge.urllib.request, "urlopen", _flaky_urlopen)
+    assert (
+        post_merge.discover_latest_cursor_artifact(
+            repository="vllm-project/vllm-sail",
+            now_ms=now_ms,
+            retry_base_s=0.0,
+        )
+        == {}
+    )
+    assert attempts_seen["n"] == 3
+
+    def _always_500(req, timeout=30):
+        raise url_err.HTTPError(req.full_url, 500, "Internal Error", {}, None)
+
+    monkeypatch.setattr(post_merge.urllib.request, "urlopen", _always_500)
+    with pytest.raises(RuntimeError) as exc_500:
+        post_merge.discover_latest_cursor_artifact(
+            repository="vllm-project/vllm-sail",
+            now_ms=now_ms,
+            retry_base_s=0.0,
+        )
+    assert "ghs_supersecret" not in str(exc_500.value)
+
+    # 2. [P1 #2a] `cpu-fast-check` bisection uses isolated worktrees, preserves clean repo,
+    #    passes `--force-reinstall`, and captures PIP_CONSTRAINT / installs build deps.
+    cpu_step = next(
+        s["run"] for s in wf_jobs["cpu-fast-check"]["steps"] if s.get("id") == "check"
+    )
+    assert "--tags --depth=1 origin" in cpu_step
+    assert "ppu_image_stack.py capture" in cpu_step
+    assert "requirements/build/cuda.txt" in cpu_step
+    assert "cpu-bisect-probe" in cpu_step
+
+    cpu_repo = tmp_path / "cpu-vllm"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(cpu_repo)], check=True)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def _commit_cpu(req_text: str, *, oot_ok: bool, msg: str) -> str:
+        (cpu_repo / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+        (cpu_repo / "tools").mkdir(parents=True, exist_ok=True)
+        (cpu_repo / "requirements" / "common.txt").write_text(
+            req_text, encoding="utf-8"
+        )
+        (cpu_repo / "requirements" / "build" / "cuda.txt").write_text(
+            "ninja\n", encoding="utf-8"
+        )
+        # Mutate tracked requirements/common.txt in place just like upstream use_existing_torch.py.
+        (cpu_repo / "tools" / "use_existing_torch.py").write_text(
+            "from pathlib import Path\n"
+            "p = Path('requirements/common.txt')\n"
+            "p.write_text(p.read_text() + '# stripped torch\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (cpu_repo / "marker.txt").write_text(
+            "OK" if oot_ok else "BREAK", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(cpu_repo), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(cpu_repo), "commit", "-qm", msg], check=True, env=git_env
+        )
+        return subprocess.check_output(
+            ["git", "-C", str(cpu_repo), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+    cpu_pin = _commit_cpu("torch==2.10\n", oot_ok=True, msg="pin")
+    cpu_g = _commit_cpu("torch==2.11\n", oot_ok=True, msg="good")
+    cpu_b1 = _commit_cpu("torch==2.12\n", oot_ok=False, msg="bad1")
+    cpu_r = _commit_cpu("torch==2.13\n", oot_ok=False, msg="red")
+
+    cpu_pin_file = tmp_path / "cpu-pin.commit"
+    cpu_pin_file.write_text(cpu_pin + "\n", encoding="utf-8")
+    pip_log = tmp_path / "pip-calls.log"
+    fake_cpu_py = tmp_path / "fake-cpu-py.sh"
+    fake_cpu_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  printf '%s\\n' "$*" >> "{pip_log}"
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_cpu_py.chmod(0o755)
+
+    def _stub_cpu_check(**kwargs):
+        marker = (Path(kwargs["vllm_src"]) / "marker.txt").read_text(encoding="utf-8")
+        out = Path(kwargs["output_json"])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        ok = marker.strip() == "OK"
+        out.write_text(
+            json.dumps(
+                {
+                    "status": "pass" if ok else "fail",
+                    "stage": "none" if ok else "plugin_registration",
+                    "target_signature": "none" if ok else "CustomOp.register_oot",
+                    "is_public_plugin_interface": not ok,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0 if ok else 1
+
+    monkeypatch.setattr(post_merge, "run_sdk_cpu_fast_check", _stub_cpu_check)
+
+    def _cpu_probe(sha: str) -> post_merge.ProbeOutcome:
+        pjson = tmp_path / f"cpu-probe-{sha[:8]}.json"
+        rc = post_merge.run_cpu_bisect_probe(
+            vllm_repo=cpu_repo,
+            sail_root=REPO_ROOT,
+            candidate_sha=sha,
+            verified_pin=cpu_pin,
+            output_json=pjson,
+            python_exe=str(fake_cpu_py),
+        )
+        data = json.loads(pjson.read_text(encoding="utf-8"))
+        return (
+            post_merge.ProbeOutcome(
+                status=data["status"],
+                stage=data["stage"],
+                target_signature=data["target_signature"],
+                is_public_plugin_interface=data["is_public_plugin_interface"],
+            )
+            if rc in (0, 1, 2)
+            else post_merge.ProbeOutcome(status="fail")
+        )
+
+    commits_cpu = post_merge.resolve_complete_first_parent_range(
+        cpu_repo, last_green_sha=cpu_g, red_sha=cpu_r
+    )
+    res_cpu = post_merge.bisect_first_failing_sha(
+        last_green_sha=cpu_g,
+        red_sha=cpu_r,
+        commits=commits_cpu,
+        probe_fn=_cpu_probe,
+        verify_baseline_first=True,
+    )
+    assert res_cpu["bisect_status"] == "converged"
+    assert res_cpu["first_failing_sha"] == cpu_b1
+    assert res_cpu["last_good_sha"] == cpu_g
+    assert "--force-reinstall" in pip_log.read_text(encoding="utf-8")
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(cpu_repo), "status", "--porcelain"], text=True
+        ).strip()
+        == ""
+    )
+
+    # 3. [P1 #2b] `ppu-probe-smoke` builds Rust artifacts with hardened docker flags,
+    #    passes real `ppu_wheel_manifest.py create`, cleans up temp dirs, and catches missing vllm-rs.
+    ppu_step = next(
+        s["run"] for s in wf_jobs["ppu-probe-smoke"]["steps"] if s.get("id") == "smoke"
+    )
+    assert "--tags" in ppu_step
+    assert "ppu-bisect-probe" in ppu_step
+
+    sail_stub = tmp_path / "sail-stub"
+    (sail_stub / "scripts" / "ci").mkdir(parents=True)
+    (sail_stub / ".github").mkdir(parents=True)
+    (sail_stub / "requirements").mkdir(parents=True)
+    (sail_stub / "requirements" / "build.txt").write_text("wheel\n", encoding="utf-8")
+    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
+        cpu_pin + "\n", encoding="utf-8"
+    )
+    shutil.copy2(
+        REPO_ROOT / "scripts/ci/ppu_wheel_manifest.py",
+        sail_stub / "scripts/ci/ppu_wheel_manifest.py",
+    )
+    # Minimal native inputs required by ppu_wheel_manifest.py create
+    for rel in (
+        ".github/workflows/_ppu-build.yaml",
+        "CMakeLists.txt",
+        "pyproject.toml",
+        "scripts/ci/build_ppu_wheels.sh",
+        "scripts/ci/ppu_image_stack.py",
+        "scripts/ci/ppu_native_fingerprint_compat.json",
+        "setup.py",
+        "vllm_sail/native/manifest.py",
+        "vllm_sail/native/plugin_manifest.py",
+        "vllm_sail/native/resources.py",
+        "vllm_sail/native/toolchain.py",
+        "cmake/stub.cmake",
+        "csrc/stub.cpp",
+    ):
+        p = sail_stub / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub\n", encoding="utf-8")
+    (sail_stub / "tests/ppu/recipes/Qwen").mkdir(parents=True)
+    (sail_stub / "tests/ppu/recipes/Qwen/Qwen3.8-27B.yaml").write_text(
+        "schema_version: ppu-serving/v1\n", encoding="utf-8"
+    )
+    shutil.copy2(
+        REPO_ROOT / "scripts/ci/ppu_recipe.py",
+        sail_stub / "scripts/ci/ppu_recipe.py",
+    )
+    subprocess.run(["git", "init", "-q", str(sail_stub)], check=True)
+    subprocess.run(["git", "-C", str(sail_stub), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(sail_stub), "commit", "-qm", "sail"], check=True, env=git_env
+    )
+
+    sail_wheels_dir = tmp_path / "sail-wheels"
+    sail_wheels_dir.mkdir()
+    import zipfile
+
+    with zipfile.ZipFile(
+        sail_wheels_dir / "vllm_sail-0.1.0-cp312-cp312-linux_x86_64.whl", "w"
+    ) as zf:
+        zf.writestr(
+            "vllm_sail-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: vllm-sail\nVersion: 0.1.0\n",
+        )
+        for mod in wheel_manifest.NATIVE_MODULES:
+            zf.writestr(f"vllm_sail/{mod}.cpython-312-x86_64-linux-gnu.so", b"\x7fELF")
+
+    runtime_calls = tmp_path / "runtime-calls.log"
+    (sail_stub / "scripts/ci/ppu_runtime_container.sh").write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+printf '%s %s\\n' "$1" "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" >> "{runtime_calls}"
+if [[ "${{PPU_CI_EXPECTED_VLLM_COMMIT}}" == "{cpu_g}" ]]; then
+  exit 0
+fi
+exit 1
+""",
+        encoding="utf-8",
+    )
+    (sail_stub / "scripts/ci/ppu_runtime_container.sh").chmod(0o755)
+
+    docker_calls = tmp_path / "docker-calls.log"
+    fake_docker = tmp_path / "bin" / "docker"
+    fake_docker.parent.mkdir(parents=True)
+    fake_docker.write_text(
+        f"""#!/usr/bin/env python3
+import os, sys, zipfile
+from pathlib import Path
+args = sys.argv[1:]
+with open("{docker_calls}", "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\\n")
+assert "--runtime=runc" in args, args
+assert "NVIDIA_VISIBLE_DEVICES=void" in args, args
+script = args[-1]
+assert "tools/build_rust.py --release" in script, script
+assert "requirements/build/cuda.txt" in script, script
+out_mount = next(a for a in args if a.endswith(":/out"))
+out_dir = Path(out_mount[:-5])
+out_dir.mkdir(parents=True, exist_ok=True)
+omit_rs = os.environ.get("TEST_OMIT_VLLM_RS") == "1"
+with zipfile.ZipFile(out_dir / "vllm-0.1.0-cp312-cp312-linux_x86_64.whl", "w") as zf:
+    zf.writestr("vllm-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\\nName: vllm\\nVersion: 0.1.0\\n")
+    if not omit_rs:
+        zf.writestr("vllm/vllm-rs", b"rustbin")
+""",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_docker.parent}:{os.environ['PATH']}")
+
+    bisect_work = tmp_path / "bisect-work"
+    bisect_work.mkdir()
+
+    def _ppu_probe(sha: str) -> post_merge.ProbeOutcome:
+        pjson = tmp_path / f"ppu-probe-{sha[:8]}.json"
+        post_merge.run_ppu_bisect_probe(
+            vllm_repo=cpu_repo,
+            sail_root=sail_stub,
+            sail_wheels_dir=sail_wheels_dir,
+            bisect_dir=bisect_work,
+            candidate_sha=sha,
+            build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
+            verified_pin=cpu_pin,
+            output_json=pjson,
+            python_exe=sys.executable,
+        )
+        data = json.loads(pjson.read_text(encoding="utf-8"))
+        return post_merge.ProbeOutcome(
+            status=data["status"],
+            stage=data["stage"],
+            target_signature=data["target_signature"],
+            is_public_plugin_interface=data["is_public_plugin_interface"],
+        )
+
+    res_ppu = post_merge.bisect_first_failing_sha(
+        last_green_sha=cpu_g,
+        red_sha=cpu_r,
+        commits=commits_cpu,
+        probe_fn=_ppu_probe,
+        verify_baseline_first=True,
+    )
+    assert res_ppu["bisect_status"] == "converged"
+    assert res_ppu["first_failing_sha"] == cpu_b1
+    assert res_ppu["last_good_sha"] == cpu_g
+    # Temp wheels.*/art.* dirs must be cleaned up on both pass and fail.
+    assert not list(bisect_work.glob("wheels.*"))
+    assert not list(bisect_work.glob("art.*"))
+
+    # Negative control: missing vllm/vllm-rs fails cleanly as wheel_build without crashing.
+    monkeypatch.setenv("TEST_OMIT_VLLM_RS", "1")
+    neg_json = tmp_path / "ppu-probe-neg.json"
+    neg_rc = post_merge.run_ppu_bisect_probe(
+        vllm_repo=cpu_repo,
+        sail_root=sail_stub,
+        sail_wheels_dir=sail_wheels_dir,
+        bisect_dir=bisect_work,
+        candidate_sha=cpu_g,
+        build_image="download.t-head.cn/docker_release/pytorch@sha256:" + "a" * 64,
+        verified_pin=cpu_pin,
+        output_json=neg_json,
+        python_exe=sys.executable,
+    )
+    assert neg_rc == 1
+    neg_data = json.loads(neg_json.read_text(encoding="utf-8"))
+    assert neg_data["status"] == "fail"
+    assert neg_data["stage"] == "wheel_build"
+    assert not list(bisect_work.glob("wheels.*"))
+    assert not list(bisect_work.glob("art.*"))
