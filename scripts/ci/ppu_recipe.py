@@ -2631,15 +2631,39 @@ def _validate_flag_list(
                 )
 
 
+def _canonical_serving_signature(
+    resolved: Mapping[str, Any],
+) -> tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]]:
+    """Normalize resolved flags and server_env for semantic no-op comparison."""
+    parsed_flags: dict[str, str | None] = {}
+    for flag, val, _ in _parse_flag_entries(list(resolved["flags"])):
+        norm_val = val
+        if flag in JSON_FLAGS and val is not None:
+            norm_val = json.dumps(
+                json.loads(val), separators=(",", ":"), sort_keys=True
+            )
+        parsed_flags[flag] = norm_val
+    return (
+        tuple(sorted(parsed_flags.items())),
+        tuple(sorted(dict(resolved["server_env"]).items())),
+    )
+
+
 def _validate_non_noop_long_context_presets(
     expanded_entries: Sequence[tuple[str, str | None, str, Mapping[str, Any]]],
     *,
     context: str,
 ) -> None:
-    baseline_by_target: dict[tuple[str, str], tuple[list[str], dict[str, str]]] = {}
-    prefill_by_target: dict[tuple[str, str], tuple[list[str], dict[str, str]]] = {}
+    baseline_by_target: dict[
+        tuple[str, str],
+        tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]],
+    ] = {}
+    prefill_by_target: dict[
+        tuple[str, str],
+        tuple[tuple[tuple[str, str | None], ...], tuple[tuple[str, str], ...]],
+    ] = {}
     for vname, pname, target_hw, resolved in expanded_entries:
-        sig = (list(resolved["flags"]), dict(resolved["server_env"]))
+        sig = _canonical_serving_signature(resolved)
         if pname is None:
             baseline_by_target[(vname, target_hw)] = sig
         elif pname == "prefill":
@@ -2649,7 +2673,7 @@ def _validate_non_noop_long_context_presets(
         if pname not in LONG_CONTEXT_PRESET_SLOTS:
             continue
         target = (vname, target_hw)
-        sig = (list(resolved["flags"]), dict(resolved["server_env"]))
+        sig = _canonical_serving_signature(resolved)
         if target in baseline_by_target and sig == baseline_by_target[target]:
             raise ValidationError(
                 f"{context}.presets.{pname}: no-op long-context preset for "
@@ -3554,6 +3578,7 @@ def iter_recipe_catalog_entries(
     recipe: dict[str, Any] | None = None,
     *,
     allow_internal_visibility: bool = False,
+    validate_long_context_presets: bool = True,
 ) -> list[dict[str, Any]]:
     """Expand every compatible ``variant x preset`` entry (including each variant baseline)."""
     rdoc = recipe if recipe is not None else _load_yaml(recipe_path)
@@ -3584,7 +3609,7 @@ def iter_recipe_catalog_entries(
                 "resolved": resolved,
             }
         )
-    if rdoc.get("ppu", {}).get("framework") == "vllm":
+    if validate_long_context_presets and rdoc.get("ppu", {}).get("framework") == "vllm":
         _validate_non_noop_long_context_presets(
             [
                 (
@@ -4493,7 +4518,9 @@ def _collect_resolved_diff_entries(
                         or rec_doc.get("ppu", {}).get("framework") != "vllm"
                     ):
                         continue
-                    for item in iter_recipe_catalog_entries(rec_path, rec_doc):
+                    for item in iter_recipe_catalog_entries(
+                        rec_path, rec_doc, validate_long_context_presets=strict
+                    ):
                         resolved = item["resolved"]
                         gate_key = (
                             rec_rel,
