@@ -341,8 +341,8 @@ class Controller:
                 return "full", str(run["id"]), source
         return "none", "", ""
 
-    def find_runs(self, pr=None, head_sha=None, *, limit=10, page_size=100, **extra):
-        query = extra or (
+    def find_runs(self, pr=None, head_sha=None, *, limit=10, page_size=100):
+        query = (
             {"created": ">=" + pr["created_at"][:10]} if pr else {"status": "success"}
         )
         found = []
@@ -444,8 +444,8 @@ class Controller:
         return self.run(pr, login, cid, action.endswith("--allow-stale"))
 
     def run(self, pr, login, cid, allow_stale):
-        sha = pr["head"]["sha"]
-        runs = self.find_runs(pr, sha)
+        sha, all_runs = pr["head"]["sha"], self.find_runs(pr)
+        runs = [r for r in all_runs if TITLE.fullmatch(r["display_title"])[2] == sha]
         active = next((r for r in runs if r["status"] != "completed"), None)
         if active:
             return f"PPU CI already running: {active['html_url']}"
@@ -465,26 +465,42 @@ class Controller:
                 f"Already tested: {completed['html_url']}. Use `/ci retry` for failed "
                 "jobs or push a new commit; write permission is required to dispatch again."
             )
-        dispatch_inputs = {
-            "pr_number": str(pr["number"]),
-            "head_sha": sha,
-            "requester": login,
-            "comment_id": str(cid),
-        }
+        keys = ("pr_number", "head_sha", "requester", "comment_id")
+        inp = dict(zip(keys, map(str, (pr["number"], sha, login, cid)), strict=True))
         self.launch(
             sha,
             f"Queued by @{login}",
             f"/actions/workflows/{WORKFLOW}/dispatches",
-            {"ref": self.default_branch, "inputs": dispatch_inputs},
+            {"ref": self.default_branch, "inputs": inp},
         )
+        done, sup_msg = set(), f"Cancelled (superseded by {sha[:12]})"
+
+        def supersede(items):
+            for old in items:
+                old_sha = TITLE.fullmatch(old["display_title"])[2]
+                if old["status"] == "completed" or old_sha == sha or old["id"] in done:
+                    continue
+                try:
+                    self.api("POST", f"/actions/runs/{old['id']}/cancel")
+                except Exception as exc:
+                    if getattr(exc, "code", None) == 409:
+                        done.add(old["id"])
+                    continue
+                done.add(old["id"])
+                best_effort(lambda s=old_sha: self.status(s, "error", sup_msg))
+
+        supersede(all_runs)
         warning = f"Warning: running {behind} commits behind base. " if behind else ""
         deadline = time.monotonic() + 30
         for _ in range(10):
             if time.monotonic() + 3 > deadline:
                 break
             self.sleep(3)
-            for run in best_effort(lambda: self.find_runs(pr, sha)) or []:
-                if TITLE.fullmatch(run["display_title"])[4] == str(cid):
+            polled = best_effort(lambda: self.find_runs(pr)) or []
+            supersede(polled)
+            for run in polled:
+                m = TITLE.fullmatch(run["display_title"])
+                if (m[2], m[4]) == (sha, str(cid)):
                     return warning + f"PPU CI queued for {sha[:12]}: {run['html_url']}"
         return warning + (
             f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
@@ -583,57 +599,44 @@ class Controller:
             f"Running (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})",
         )
         skip = best_effort(lambda: self.skips_ppu(pr, inputs["head_sha"])) is True
-        mode, build, source = ("skip", "", "")
-        if not skip:
-            mode, build, source = best_effort(
-                lambda: self.reusable_wheels(inputs["head_sha"])
-            ) or ("none", "", "")
+        reused = (
+            None
+            if skip
+            else best_effort(lambda: self.reusable_wheels(inputs["head_sha"]))
+        )
+        mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""
-        with open(self.env["GITHUB_OUTPUT"], "a") as output:
-            output.write(
-                f"pr_head_ref={pr['head']['ref']}\n"
-                f"skip_ppu={'true' if skip else 'false'}\n"
-                f"existing_build_run_id={existing}\n"
-                f"wheel_source_sha={source}\n"
+        with open(self.env["GITHUB_OUTPUT"], "a") as out:
+            out.write(
+                f"pr_head_ref={pr['head']['ref']}\nskip_ppu={str(skip).lower()}\n"
+                f"existing_build_run_id={existing}\nwheel_source_sha={source}\n"
             )
 
     def report(self):
         inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
-        stages = ("validate", "cpu", "ppu")
-        results = {s: needs.get(s, {}).get("result") for s in stages}
+        results = {
+            s: needs.get(s, {}).get("result") for s in ("validate", "cpu", "ppu")
+        }
         skipped = needs.get("validate", {}).get("outputs", {}).get("skip_ppu") == "true"
-        state, description, superseded = "success", "Passed", False
+        state, description = "success", "Passed"
         if skipped and all(r == "success" for r in results.values()):
             description = "Passed (PPU skipped: no PPU-impacting changes)"
         if "cancelled" in results.values():
-            pr_stub = {"number": int(inputs["pr_number"])}
-            runs = best_effort(
-                lambda: self.find_runs(
-                    pr_stub, inputs["head_sha"], limit=1, branch=self.default_branch
-                )
-            )
-            run_id = int(self.env["GITHUB_RUN_ID"])
-            superseded = any(r["id"] > run_id for r in runs or ())
-            state = "error"
-            description = "Cancelled (superseded)" if superseded else "Cancelled"
+            state, description = "error", "Cancelled"
         elif any(r != "success" for r in results.values()):
             stage = next(s for s, r in results.items() if r != "success")
             state, description = "failure", f"{stage} failed"
         description += f" (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})"
-        if not superseded:
-            self.status(inputs["head_sha"], state, description)
+        self.status(inputs["head_sha"], state, description)
 
         def comment():
             number, cid = inputs["pr_number"], inputs["comment_id"]
             previous = self.find_comment(number, marker(cid))
             text = f"PPU CI: {description}: {self.execution_url}"
             if previous:
-                self.api(
-                    "PATCH",
-                    f"/issues/comments/{previous['id']}",
-                    {"body": f"{marker(cid)}\n{text}"},
-                )
+                body = {"body": f"{marker(cid)}\n{text}"}
+                self.api("PATCH", f"/issues/comments/{previous['id']}", body)
             else:
                 self.reply(number, cid, text)
 
