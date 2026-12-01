@@ -746,6 +746,7 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
         "vllm_ref",
         "pytorch_sail_arch",
         "resolve_native_donors",
+        "diagnostics_mode",
     }
     assert call["inputs"]["resolve_native_donors"]["type"] == "boolean"
     assert call["inputs"]["resolve_native_donors"]["default"] is False
@@ -1151,7 +1152,9 @@ def test_pr_wheel_verification_runs_inside_the_runtime_container():
     for script in (pin_script, model_script):
         assert '--vllm-commit "${EXPECTED_VLLM_COMMIT}"' in script
         assert '--sail-commit "${EXPECTED_SAIL_COMMIT}"' in script
-    assert "PPU PIN UT SKIP" in pin_script
+    assert "PPU PIN UT SKIP" not in pin_script
+    assert "PPU PIN UT UNVERIFIED" in pin_script
+    assert "PPU E2E SMOKE UNVERIFIED" in model_script
 
     # perf_regression.sh also verifies commits when the env vars are set
     perf_script = (ROOT / "scripts/ci/perf_regression.sh").read_text()
@@ -1746,19 +1749,26 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
 
 
 def test_recipe_model_sanity_has_one_scheduled_entry():
-    callers = []
+    callers = {}
     for path in WORKFLOWS.iterdir():
         if path.suffix not in {".yaml", ".yml"}:
             continue
         config = workflow(path.name)
         if "schedule" not in config[True]:
             continue
-        if any(
-            job.get("uses") == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
+        ms_jobs = [
+            job
             for job in config["jobs"].values()
-        ):
-            callers.append(path.name)
-    assert callers == ["ppu-accuracy-nightly.yaml"]
+            if job.get("uses") == "./.github/workflows/_ppu-recipe-model-sanity.yaml"
+        ]
+        if ms_jobs:
+            callers[path.name] = ms_jobs
+    assert set(callers) <= {"ppu-accuracy-nightly.yaml", "upstream-canary.yaml"}
+    assert "ppu-accuracy-nightly.yaml" in callers
+    if "upstream-canary.yaml" in callers:
+        assert all(
+            "rc_qualify" in job.get("if", "") for job in callers["upstream-canary.yaml"]
+        )
 
 
 @pytest.mark.parametrize(
@@ -4303,9 +4313,12 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
             ("source_rel", "trusted_rel"),
         ),
     }
-    assert discovered == expected
+    custom_cleanup = {
+        ("upstream-canary.yaml", "ppu-probe-smoke"): ("runtime", ("source_rel",)),
+    }
+    assert discovered == {**expected, **custom_cleanup}
 
-    for (wf_name, job_id), (setup_id, rel_keys) in discovered.items():
+    for (wf_name, job_id), (setup_id, rel_keys) in expected.items():
         job = workflow(wf_name)["jobs"][job_id]
         cleanup = job["steps"][-1]
         assert cleanup["name"] == "Clean up isolated checkout directories"
@@ -4316,6 +4329,17 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         env_values = set(cleanup.get("env", {}).values())
         for rel_key in rel_keys:
             assert f"${{{{ steps.{setup_id}.outputs.{rel_key} }}}}" in env_values
+
+    canary_job = workflow("upstream-canary.yaml")["jobs"]["ppu-probe-smoke"]
+    canary_cleanup = canary_job["steps"][-1]
+    assert canary_cleanup["name"] == "Remove temporary runner directories"
+    assert canary_cleanup["if"] == "always()"
+    assert (
+        canary_cleanup.get("env", {}).get("SOURCE_DIR")
+        == "${{ steps.runtime.outputs.source }}"
+    )
+    assert '"${SOURCE_DIR:-}"' in canary_cleanup["run"]
+    assert 'rm -rf "${cleanup_dirs[@]}"' in canary_cleanup["run"]
 
 
 def test_isolated_checkout_cleanup_step_removes_only_owned_ppu_dirs(tmp_path):
