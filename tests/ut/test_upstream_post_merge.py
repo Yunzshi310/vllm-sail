@@ -9817,3 +9817,578 @@ exec "{real_docker}" "$@"
     )
     for p_str in paths_4.values():
         assert not Path(p_str).exists()
+
+
+def test_ppu_probe_smoke_and_cleanup_outcome_attribution_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Smoke and cleanup outcomes are attributed independently through resolve-outcome and publish."""
+    from typing import Any
+
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    ppu_job = wf["jobs"]["ppu-probe-smoke"]
+    publish_job = wf["jobs"]["publish-and-triage"]
+    ppu_steps = {s.get("id") or s.get("name"): s for s in ppu_job["steps"]}
+    cleanup_step = next(
+        s
+        for s in ppu_job["steps"]
+        if s.get("name") == "Remove temporary runner directories"
+    )
+    assert ppu_steps["smoke"]["id"] == "smoke"
+    assert cleanup_step.get("id") == "cleanup"
+    assert ppu_job["outputs"]["smoke_outcome"] == "${{ steps.smoke.outcome }}"
+    assert ppu_job["outputs"]["cleanup_outcome"] == "${{ steps.cleanup.outcome }}"
+
+    publish_step = next(s for s in publish_job["steps"] if s.get("id") == "publish")
+    fail_gate_step = next(
+        s
+        for s in publish_job["steps"]
+        if s.get("name")
+        == "Fail workflow when compatibility regression or infra error occurred"
+    )
+    pub_env_cfg = publish_step["env"]
+    assert pub_env_cfg["PPU_JOB_RESULT"] == "${{ needs.ppu-probe-smoke.result }}"
+    assert (
+        pub_env_cfg["PPU_SMOKE_RESULT"]
+        == "${{ needs.ppu-probe-smoke.outputs.smoke_outcome || '' }}"
+    )
+    assert (
+        pub_env_cfg["PPU_CLEANUP_RESULT"]
+        == "${{ needs.ppu-probe-smoke.outputs.cleanup_outcome || '' }}"
+    )
+    assert '--ppu-job-result "${PPU_JOB_RESULT}"' in publish_step["run"]
+    assert '--ppu-smoke-result "${PPU_SMOKE_RESULT}"' in publish_step["run"]
+    assert '--ppu-cleanup-result "${PPU_CLEANUP_RESULT}"' in publish_step["run"]
+
+    real_pin = (
+        (REPO_ROOT / ".github/vllm-main-verified.commit")
+        .read_text(encoding="utf-8")
+        .strip()
+    )
+    target_sha = "b" * 40
+    sail_sha = "c" * 40
+    docs_sha = "d" * 40
+
+    sail_stub = tmp_path / "sail-stub"
+    (sail_stub / "scripts" / "ci").mkdir(parents=True)
+    (sail_stub / ".github").mkdir(parents=True)
+    (sail_stub / ".github" / "vllm-main-verified.commit").write_text(
+        real_pin + "\n", encoding="utf-8"
+    )
+    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+container="vllm-sail-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$1"
+if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
+  (umask 077; printf '%s\\n' "${container}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
+fi
+docker create --name "${container}" \\
+  --label "io.vllm-sail.managed=true" \\
+  --label "io.vllm-sail.run-id=${GITHUB_RUN_ID:-local}" \\
+  --label "io.vllm-sail.run-attempt=${GITHUB_RUN_ATTEMPT:-1}" \\
+  dummy >"${PPU_CI_ARTIFACT_DIR}/container-id.txt"
+if [[ -n "${PPU_CI_OWNED_CONTAINERS_FILE:-}" && ! -L "${PPU_CI_OWNED_CONTAINERS_FILE}" ]]; then
+  cid="$(tr -d '[:space:]' < "${PPU_CI_ARTIFACT_DIR}/container-id.txt" 2>/dev/null || true)"
+  [[ -n "${cid}" ]] && (umask 077; printf '%s\\n' "${cid}" >>"${PPU_CI_OWNED_CONTAINERS_FILE}") || true
+fi
+docker start --attach "${container}"
+if [[ "${TEST_SMOKE_FAIL:-0}" == "1" ]]; then
+  exit 1
+fi
+""",
+        encoding="utf-8",
+    )
+    (sail_stub / "scripts" / "ci" / "ppu_runtime_container.sh").chmod(0o755)
+    shutil.copy2(
+        REPO_ROOT / "scripts/ci/ppu_upstream_post_merge.py",
+        sail_stub / "scripts/ci/ppu_upstream_post_merge.py",
+    )
+
+    live_dir = tmp_path / "live-containers"
+    live_dir.mkdir()
+    mock_docker = tmp_path / "bin" / "docker"
+    mock_docker.parent.mkdir(parents=True)
+    mock_docker.write_text(
+        f"""#!/usr/bin/env python3
+import hashlib, json, os, re, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+sub = args[0]
+live_dir = Path("{live_dir}")
+
+def _load_all():
+    out = []
+    for p in sorted(live_dir.iterdir()):
+        if p.is_file():
+            out.append((p, json.loads(p.read_text(encoding="utf-8"))))
+    return out
+
+if sub in ("stop", "rm"):
+    if os.environ.get("TEST_FAIL_CLEANUP") == "1":
+        raise SystemExit(1)
+    target = args[-1]
+    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
+    if not hits:
+        print(f"Error response from daemon: No such container: {{target}}", file=sys.stderr)
+        raise SystemExit(1)
+    for p, _ in hits:
+        p.unlink(missing_ok=True)
+    raise SystemExit(0)
+
+if sub == "ps":
+    filters = []
+    idx = 1
+    while idx < len(args):
+        if args[idx] == "--filter" and idx + 1 < len(args):
+            filters.append(args[idx + 1])
+            idx += 2
+        else:
+            idx += 1
+    for _, doc in _load_all():
+        ok = True
+        for flt in filters:
+            if flt.startswith("label="):
+                k, _, v = flt[len("label="):].partition("=")
+                if doc.get("labels", {{}}).get(k) != v:
+                    ok = False
+                    break
+            elif flt.startswith("name="):
+                if not re.search(flt[len("name="):], "/" + doc.get("name", "")):
+                    ok = False
+                    break
+        if ok:
+            print(doc["cid"])
+    raise SystemExit(0)
+
+if sub == "inspect":
+    target = args[-1]
+    hits = [(p, d) for p, d in _load_all() if p.name == target or d.get("name") == target or d.get("cid") == target]
+    if not hits:
+        print(f"Error: No such object: {{target}}", file=sys.stderr)
+        raise SystemExit(1)
+    _, doc = hits[0]
+    labels = doc.get("labels", {{}})
+    print(f"{{labels.get('io.vllm-sail.run-id', '')}}:{{labels.get('io.vllm-sail.run-attempt', '')}}:/{{doc.get('name', '')}}")
+    raise SystemExit(0)
+
+if sub == "create":
+    name = args[args.index("--name") + 1]
+    labels = {{}}
+    i = 1
+    while i < len(args):
+        if args[i] == "--label" and i + 1 < len(args):
+            k, _, v = args[i + 1].partition("=")
+            labels[k] = v
+            i += 2
+        else:
+            i += 1
+    cid = hashlib.sha256(name.encode("utf-8")).hexdigest()
+    (live_dir / name).write_text(json.dumps({{"name": name, "cid": cid, "labels": labels}}), encoding="utf-8")
+    print(cid)
+    raise SystemExit(0)
+
+if sub == "start":
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_docker.chmod(0o755)
+
+    def _run_case(
+        label: str, *, run_id: str, smoke_fail: bool, cleanup_fail: bool
+    ) -> dict[str, Any]:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        runner_temp = case_dir / "runner-temp"
+        runner_temp.mkdir()
+        job_ws = case_dir / "ws"
+        job_ws.mkdir()
+        rt_out = case_dir / "rt.out"
+        rt_env = case_dir / "rt.env"
+        rt_out.write_text("", encoding="utf-8")
+        rt_env.write_text("", encoding="utf-8")
+        base_env = {
+            **os.environ,
+            "PATH": f"{mock_docker.parent}:{os.environ['PATH']}",
+            "GITHUB_RUN_ID": run_id,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_WORKSPACE": str(job_ws),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_ENV": str(rt_env),
+            "GITHUB_OUTPUT": str(rt_out),
+            "TEST_SMOKE_FAIL": "1" if smoke_fail else "0",
+            "TEST_FAIL_CLEANUP": "1" if cleanup_fail else "0",
+        }
+        subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["runtime"]["run"]],
+            env=base_env,
+            check=True,
+            timeout=20,
+        )
+        rt_outputs = dict(
+            line.split("=", 1)
+            for line in rt_out.read_text(encoding="utf-8").splitlines()
+        )
+        rt_envs = dict(
+            line.split("=", 1)
+            for line in rt_env.read_text(encoding="utf-8").splitlines()
+        )
+        shutil.copytree(sail_stub, rt_outputs["source"])
+        job_env = {
+            **base_env,
+            **rt_envs,
+            "TARGET_SHA": target_sha,
+            "LAST_GREEN_SHA": "",
+            "FALLBACK_GREEN_SHAS": "",
+            "PPU_CI_SOURCE_DIR": rt_outputs["source"],
+            "PPU_CI_SOURCE_SHA": sail_sha,
+            "PPU_CI_WHEELS_DIR": rt_outputs["wheels"],
+            "PPU_CI_ARTIFACT_DIR": rt_outputs["artifacts"],
+            "BISECT_DIR": rt_outputs["bisect_dir"],
+            "WHEELS_DIR": rt_outputs["wheels"],
+            "ARTIFACT_DIR": rt_outputs["artifacts"],
+            "SOURCE_DIR": rt_outputs["source"],
+            "GIT_CONFIG_TEMP": rt_outputs["GIT_CONFIG_GLOBAL"],
+            "OWNED_CONTAINERS_FILE": rt_outputs["owned_containers"],
+        }
+        smoke_proc = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", ppu_steps["smoke"]["run"]],
+            env=job_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        cleanup_proc = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", cleanup_step["run"]],
+            env=job_env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+
+        smoke_outcome = "success" if smoke_proc.returncode == 0 else "failure"
+        cleanup_outcome = "success" if cleanup_proc.returncode == 0 else "failure"
+        ppu_job_result = (
+            "success"
+            if (smoke_outcome == "success" and cleanup_outcome == "success")
+            else "failure"
+        )
+
+        pub_stage = case_dir / "pub-stage"
+        meta_dir = pub_stage / "post-merge-meta"
+        meta_dir.mkdir(parents=True)
+        (meta_dir / "cpu-result.json").write_text(
+            json.dumps({"status": "pass", "stage": "none"}), encoding="utf-8"
+        )
+        pub_out = case_dir / "pub.out"
+        pub_summary = case_dir / "step-summary.md"
+        pub_out.write_text("", encoding="utf-8")
+        pub_summary.write_text("", encoding="utf-8")
+
+        pub_script = publish_step["run"].replace(
+            "/tmp/post-merge-", f"{pub_stage}/post-merge-"
+        )
+        pub_env = {
+            **os.environ,
+            "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}",
+            "GITHUB_SHA": sail_sha,
+            "GITHUB_OUTPUT": str(pub_out),
+            "GITHUB_STEP_SUMMARY": str(pub_summary),
+            "SELECTED_GEAR": "probe",
+            "TARGET_SHA": target_sha,
+            "RC_TAG": "",
+            "RUN_CPU": "true",
+            "RUN_PPU": "true",
+            "PPU_SKIP_REASON": "none",
+            "HAS_ROUTE_CURSOR": "false",
+            "HAS_NEWER_EXTERNAL_CURSOR": "false",
+            "OPS_IMAGE": "",
+            "BUILD_IMAGE": "",
+            "ROUTE_RESULT": "success",
+            "BUILD_RESULT": "success",
+            "CPU_RESULT": "success",
+            "PPU_JOB_RESULT": ppu_job_result,
+            "PPU_SMOKE_RESULT": smoke_outcome,
+            "PPU_CLEANUP_RESULT": cleanup_outcome,
+            "RC_PIN_RESULT": "skipped",
+            "RC_FAST_RESULT": "skipped",
+            "RC_MODEL_RESULT": "skipped",
+            "RC_OPS_SELECT_RESULT": "skipped",
+            "RC_OPS_RESULT": "skipped",
+            "BUMP_RESULT": "skipped",
+            "RUN_URL": "https://github.com/vllm-project/vllm-sail/actions/runs/999",
+            "GITHUB_TOKEN": "dummy",
+        }
+        subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", pub_script],
+            cwd=REPO_ROOT,
+            env=pub_env,
+            check=True,
+            timeout=20,
+        )
+        pub_outputs = dict(
+            line.split("=", 1)
+            for line in pub_out.read_text(encoding="utf-8").splitlines()
+        )
+        final_proc = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", fail_gate_step["run"]],
+            env={**os.environ, "FINAL_STATUS": pub_outputs["final_status"]},
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        public_dir = pub_stage / "post-merge-public"
+        return {
+            "smoke_rc": smoke_proc.returncode,
+            "cleanup_rc": cleanup_proc.returncode,
+            "ppu_job_result": ppu_job_result,
+            "ledger_exists": Path(rt_outputs["owned_containers"]).is_file(),
+            "final_gate_rc": final_proc.returncode,
+            "final_status": pub_outputs["final_status"],
+            "public_summary": json.loads(
+                (public_dir / "public-summary.json").read_text(encoding="utf-8")
+            ),
+            "cursor": json.loads(
+                (public_dir / "cursor.json").read_text(encoding="utf-8")
+            ),
+            "issue_payload": json.loads(
+                (public_dir / "issue-payload.json").read_text(encoding="utf-8")
+            ),
+        }
+
+    # Case 1: Smoke passes, Docker cleanup fails -> job remains red, infra_error, no compat failure / no SAIL issue.
+    c1 = _run_case(
+        "smoke-pass-cleanup-fail", run_id="374501", smoke_fail=False, cleanup_fail=True
+    )
+    assert c1["smoke_rc"] == 0
+    assert c1["cleanup_rc"] != 0
+    assert c1["ppu_job_result"] == "failure"
+    assert c1["ledger_exists"] is True
+    assert c1["final_gate_rc"] != 0
+    assert c1["final_status"] == "infra_error"
+    assert c1["public_summary"]["status"] == "infra_error"
+    assert c1["public_summary"]["checks"]["cpu_fast_check"] == "pass"
+    assert c1["public_summary"]["checks"]["ppu_smoke"] == "infra_error"
+    assert c1["public_summary"]["triage"]["classification"] == "infra_error"
+    assert c1["public_summary"]["triage"]["stage"] == "ppu_probe_cleanup"
+    assert c1["public_summary"]["triage"]["bucket_key"] is None
+    assert c1["public_summary"]["bisect"]["first_failing_sha"] is None
+    assert c1["cursor"]["last_ppu_status"] == "pass"
+    assert c1["cursor"]["last_ppu_tested_sha"] == real_pin
+    assert c1["cursor"]["last_ppu_green_sha"] == real_pin
+    assert c1["cursor"]["last_probe_record"]["ppu_status"] == "infra_error"
+    assert c1["cursor"]["last_probe_record"]["last_ppu_result_status"] == "pass"
+    assert c1["issue_payload"]["should_file_sail_issue"] is False
+    assert c1["issue_payload"]["should_file_upstream_issue"] is False
+    assert c1["issue_payload"]["title"] == ""
+
+    # Clean up intentionally leaked mock container from live_dir before Case 2.
+    (live_dir / "vllm-sail-374501-1-recipe-sanity").unlink(missing_ok=True)
+
+    # Downstream consumers on Case 1 cursor: re-polling target_sha cannot skip as already_tested,
+    # real code diff from last_ppu_green_sha (real_pin) runs PPU, and pin bump returns None.
+    repoll_target = post_merge.route_three_gears(
+        ls_remote_data={"main_sha": target_sha, "tags": {}},
+        verified_pin=real_pin,
+        release_baseline_tag="v0.33.0",
+        requested_gear="probe",
+        cursor=c1["cursor"],
+    )
+    assert repoll_target["run_ppu"] is True
+    assert repoll_target["ppu_skip_reason"] == "none"
+
+    route_after_infra = post_merge.route_three_gears(
+        ls_remote_data={"main_sha": docs_sha, "tags": {}},
+        verified_pin=real_pin,
+        release_baseline_tag="v0.33.0",
+        requested_gear="probe",
+        cursor=c1["cursor"],
+        changed_paths_since_ppu=["vllm/v1/engine.py", "docs/readme.md"],
+        changed_files_base_sha=c1["cursor"]["last_ppu_green_sha"],
+    )
+    assert route_after_infra["last_green_sha"] == real_pin
+    assert route_after_infra["run_ppu"] is True
+    assert route_after_infra["ppu_skip_reason"] == "none"
+    assert (
+        post_merge.select_pin_bump_candidate(
+            c1["cursor"]["probe_history"], verified_pin=real_pin
+        )
+        is None
+    )
+
+    # Case 2: Smoke passes and cleanup succeeds -> pass, green cursor advances.
+    c2 = _run_case(
+        "smoke-pass-cleanup-pass", run_id="374502", smoke_fail=False, cleanup_fail=False
+    )
+    assert c2["smoke_rc"] == 0
+    assert c2["cleanup_rc"] == 0
+    assert c2["ledger_exists"] is False
+    assert c2["final_gate_rc"] == 0
+    assert c2["final_status"] == "pass"
+    assert c2["public_summary"]["status"] == "pass"
+    assert c2["public_summary"]["checks"]["cpu_fast_check"] == "pass"
+    assert c2["public_summary"]["checks"]["ppu_smoke"] == "pass"
+    assert c2["public_summary"]["triage"]["classification"] == "none"
+    assert c2["cursor"]["last_ppu_status"] == "pass"
+    assert c2["cursor"]["last_ppu_tested_sha"] == target_sha
+    assert c2["cursor"]["last_ppu_green_sha"] == target_sha
+    assert c2["issue_payload"]["should_file_sail_issue"] is False
+    assert c2["issue_payload"]["should_file_upstream_issue"] is False
+    assert (
+        post_merge.select_pin_bump_candidate(
+            c2["cursor"]["probe_history"], verified_pin=real_pin
+        )
+        == target_sha
+    )
+
+    # Case 3: Genuine smoke failure and cleanup succeeds -> preserves compatibility fail + SAIL issue.
+    c3 = _run_case(
+        "smoke-fail-cleanup-pass", run_id="374503", smoke_fail=True, cleanup_fail=False
+    )
+    assert c3["smoke_rc"] != 0
+    assert c3["cleanup_rc"] == 0
+    assert c3["final_gate_rc"] != 0
+    assert c3["final_status"] == "fail"
+    assert c3["public_summary"]["status"] == "fail"
+    assert c3["public_summary"]["checks"]["ppu_smoke"] == "fail"
+    assert (
+        c3["public_summary"]["triage"]["classification"] == "sail_internal_patch_drift"
+    )
+    assert c3["public_summary"]["triage"]["stage"] == "ppu_probe_smoke"
+    assert c3["cursor"]["last_ppu_status"] == "fail"
+    assert c3["cursor"]["last_ppu_tested_sha"] == target_sha
+    assert c3["cursor"]["last_ppu_green_sha"] == real_pin
+    assert c3["issue_payload"]["should_file_sail_issue"] is True
+    assert c3["issue_payload"]["should_file_upstream_issue"] is False
+    assert "ppu_probe_smoke" in c3["issue_payload"]["title"]
+
+    # Case 3b: Both smoke and cleanup fail -> compatibility failure attribution still preserved!
+    c3b = _run_case(
+        "smoke-fail-cleanup-fail", run_id="374504", smoke_fail=True, cleanup_fail=True
+    )
+    assert c3b["smoke_rc"] != 0 and c3b["cleanup_rc"] != 0
+    assert c3b["final_status"] == "fail"
+    assert c3b["public_summary"]["checks"]["ppu_smoke"] == "fail"
+    assert c3b["cursor"]["last_ppu_status"] == "fail"
+    assert c3b["issue_payload"]["should_file_sail_issue"] is True
+    (live_dir / "vllm-sail-374504-1-recipe-sanity").unlink(missing_ok=True)
+
+    # Edge cases: pre-smoke job failure & split-run deferred CPU preservation & forced green rerun infra_error.
+    pre_smoke_fail = post_merge.evaluate_workflow_outcome(
+        selected_gear="probe",
+        target_sha=target_sha,
+        run_cpu=True,
+        run_ppu=True,
+        ppu_skip_reason="none",
+        build_result="success",
+        cpu_result="success",
+        ppu_job_result="failure",
+        ppu_smoke_result="skipped",
+        ppu_cleanup_result="success",
+    )
+    assert pre_smoke_fail == {
+        "status": "infra_error",
+        "cpu_status": "pass",
+        "ppu_status": "infra_error",
+        "ppu_skip_reason": "none",
+        "failure_stage": "ppu_probe_smoke",
+    }
+
+    split_cpu_pass = post_merge.advance_cursor(
+        None,
+        verified_pin=real_pin,
+        selected_gear="probe",
+        target_sha=target_sha,
+        status="deferred",
+        cpu_status="pass",
+        ppu_status="skipped",
+        ppu_skip_reason="deferred_for_sail_pr_ci",
+    )
+    split_ppu_infra = post_merge.advance_cursor(
+        split_cpu_pass,
+        verified_pin=real_pin,
+        selected_gear="probe",
+        target_sha=target_sha,
+        status="infra_error",
+        cpu_status="not_run",
+        ppu_status="infra_error",
+    )
+    assert split_ppu_infra["last_cpu_status"] == "pass"
+    assert split_ppu_infra["last_cpu_green_sha"] == target_sha
+    assert split_ppu_infra["last_ppu_status"] == "pass"
+    assert split_ppu_infra["last_ppu_green_sha"] == real_pin
+    assert split_ppu_infra["last_ppu_tested_sha"] == real_pin
+    assert split_ppu_infra["probe_history"][0]["cpu_status"] == "pass"
+
+    forced_rerun_infra = post_merge.advance_cursor(
+        c2["cursor"],
+        verified_pin=real_pin,
+        selected_gear="probe",
+        target_sha=target_sha,
+        status="infra_error",
+        cpu_status="pass",
+        ppu_status="infra_error",
+    )
+    assert forced_rerun_infra["last_ppu_status"] == "pass"
+    assert forced_rerun_infra["last_ppu_green_sha"] == real_pin
+    assert forced_rerun_infra["last_ppu_tested_sha"] == real_pin
+
+    # PPU bisect hitting baseline_control_failed downgrades ppu_status to infra_error too.
+    bisect_ctrl_dir = tmp_path / "bisect-ctrl-infra"
+    bisect_ctrl_dir.mkdir()
+    (bisect_ctrl_dir / "bisect-result.json").write_text(
+        json.dumps(
+            {
+                "bisect_status": "baseline_control_failed",
+                "stage": "ppu_probe_smoke",
+                "target_signature": "runner_oom",
+                "is_public_plugin_interface": False,
+                "steps_executed": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pub_bisect_ctrl = bisect_ctrl_dir / "public"
+    assert (
+        post_merge.main(
+            [
+                "publish",
+                "--gear",
+                "probe",
+                "--status",
+                "fail",
+                "--sail-sha",
+                sail_sha,
+                "--upstream-sha",
+                target_sha,
+                "--cpu-status",
+                "pass",
+                "--ppu-status",
+                "fail",
+                "--failure-stage",
+                "ppu_probe_smoke",
+                "--bisect-result-json",
+                str(bisect_ctrl_dir / "bisect-result.json"),
+                "--public-dir",
+                str(pub_bisect_ctrl),
+            ]
+        )
+        == 0
+    )
+    ctrl_sum = json.loads(
+        (pub_bisect_ctrl / "public-summary.json").read_text(encoding="utf-8")
+    )
+    ctrl_cur = json.loads((pub_bisect_ctrl / "cursor.json").read_text(encoding="utf-8"))
+    ctrl_iss = json.loads(
+        (pub_bisect_ctrl / "issue-payload.json").read_text(encoding="utf-8")
+    )
+    assert ctrl_sum["status"] == "infra_error"
+    assert ctrl_sum["checks"]["ppu_smoke"] == "infra_error"
+    assert ctrl_cur["last_ppu_status"] == "pass"
+    assert ctrl_iss["should_file_sail_issue"] is False

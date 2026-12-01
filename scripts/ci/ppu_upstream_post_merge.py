@@ -87,6 +87,7 @@ VALID_STAGES = (
     "patch_drift",
     "kernel_port_check",
     "ppu_probe_smoke",
+    "ppu_probe_cleanup",
     "rc_pin_ut",
     "rc_fast_sanity",
     "rc_model_sanity",
@@ -2502,6 +2503,8 @@ def evaluate_workflow_outcome(
     build_result: str = "skipped",
     cpu_result: str = "skipped",
     ppu_smoke_result: str = "skipped",
+    ppu_cleanup_result: str = "",
+    ppu_job_result: str = "",
     rc_pin_result: str = "skipped",
     rc_fast_result: str = "skipped",
     rc_model_result: str = "skipped",
@@ -2570,13 +2573,37 @@ def evaluate_workflow_outcome(
                 "failure_stage": "plugin_registration",
             }
         if run_ppu:
-            ppu_st = "pass" if ppu_smoke_result == "success" else "fail"
+            smoke_res = ppu_smoke_result.strip().lower()
+            cleanup_res = ppu_cleanup_result.strip().lower()
+            job_res = ppu_job_result.strip().lower()
+            if (
+                smoke_res == "success"
+                and cleanup_res in ("", "success")
+                and job_res in ("", "success")
+            ):
+                return {
+                    "status": "pass",
+                    "cpu_status": cpu_st,
+                    "ppu_status": "pass",
+                    "ppu_skip_reason": "none",
+                    "failure_stage": "none",
+                }
+            if smoke_res == "failure":
+                return {
+                    "status": "fail",
+                    "cpu_status": cpu_st,
+                    "ppu_status": "fail",
+                    "ppu_skip_reason": "none",
+                    "failure_stage": "ppu_probe_smoke",
+                }
             return {
-                "status": "pass" if ppu_st == "pass" else "fail",
+                "status": "infra_error",
                 "cpu_status": cpu_st,
-                "ppu_status": ppu_st,
+                "ppu_status": "infra_error",
                 "ppu_skip_reason": "none",
-                "failure_stage": "none" if ppu_st == "pass" else "ppu_probe_smoke",
+                "failure_stage": "ppu_probe_cleanup"
+                if cleanup_res not in ("", "success")
+                else "ppu_probe_smoke",
             }
         return {
             "status": "deferred" if safe_skip == "deferred_for_sail_pr_ci" else "pass",
@@ -3178,8 +3205,8 @@ def advance_cursor(
 
     pre_lane_failure = (
         status in ("fail", "infra_error")
-        and cpu_status not in ("pass", "fail")
-        and ppu_status not in ("pass", "fail")
+        and cpu_status not in ("pass", "fail", "infra_error")
+        and ppu_status not in ("pass", "fail", "infra_error")
     )
 
     prior_history = [dict(r) for r in (updated.get("probe_history") or [])]
@@ -3265,7 +3292,7 @@ def advance_cursor(
             rec_cpu = "infra_error" if status == "infra_error" else "fail"
         elif (
             cpu_status == "not_run"
-            and status in ("pass", "deferred")
+            and status in ("pass", "deferred", "infra_error")
             and prior_b is not None
             and prior_b.get("cpu_status") == "pass"
         ):
@@ -3274,7 +3301,7 @@ def advance_cursor(
             rec_cpu = cpu_status
 
         older_green = _older_ppu_green_from(older_slice)
-        if ppu_status in ("pass", "fail", "infra_error"):
+        if ppu_status in ("pass", "fail"):
             b_tested = target_sha
             if ppu_status == "pass" and rec_cpu == "pass":
                 b_green = target_sha
@@ -3286,13 +3313,17 @@ def advance_cursor(
             b_tested = str(prior_b.get("last_ppu_tested_sha") or older_green)
             prev_b_green = str(prior_b.get("last_ppu_green_sha") or older_green)
             b_green = older_green if prev_b_green == target_sha else prev_b_green
-            b_res = (
-                "fail"
-                if (pre_lane_failure and b_tested == target_sha)
-                else str(prior_b.get("last_ppu_result_status") or "pass")
-            )
-            if b_tested == target_sha and b_res != "pass":
-                b_green = older_green
+            if ppu_status == "infra_error" and b_tested == target_sha:
+                b_tested = b_green
+                b_res = "pass"
+            else:
+                b_res = (
+                    "fail"
+                    if (pre_lane_failure and b_tested == target_sha)
+                    else str(prior_b.get("last_ppu_result_status") or "pass")
+                )
+                if b_tested == target_sha and b_res != "pass":
+                    b_green = older_green
         else:
             base_rec = older_slice[0] if older_slice else None
             b_tested = (
@@ -3341,7 +3372,7 @@ def advance_cursor(
                 up_s = rec_up["upstream_sha"]
                 p_st = rec_up.get("ppu_status", "not_run")
                 c_st = rec_up.get("cpu_status", "not_run")
-                if p_st in ("pass", "fail", "infra_error"):
+                if p_st in ("pass", "fail"):
                     eff_tested = up_s
                     if p_st == "pass" and c_st == "pass":
                         eff_green = up_s
@@ -3419,7 +3450,7 @@ def advance_cursor(
                     updated["last_ppu_status"] = "fail"
 
     # Hardware cursor advances ONLY when device smoke actually executed!
-    if ppu_status in ("pass", "fail", "infra_error"):
+    if ppu_status in ("pass", "fail"):
         updated["last_ppu_tested_sha"] = target_sha
         updated["last_ppu_status"] = (
             "pass"
@@ -3430,6 +3461,22 @@ def advance_cursor(
             updated["last_ppu_green_sha"] = target_sha
         elif updated["last_ppu_green_sha"] == target_sha:
             updated["last_ppu_green_sha"] = _older_ppu_green_from(older_without_target)
+    elif ppu_status == "infra_error":
+        older_ppu_green = _older_ppu_green_from(older_without_target)
+        if updated["last_ppu_green_sha"] == target_sha:
+            updated["last_ppu_green_sha"] = older_ppu_green
+        if updated["last_ppu_tested_sha"] == target_sha:
+            updated["last_ppu_tested_sha"] = updated["last_ppu_green_sha"]
+            updated["last_ppu_status"] = "pass"
+        active_excluded = _collect_excluded_control_shas(updated)
+        if updated["last_ppu_green_sha"] in active_excluded:
+            fallback_p = _older_ppu_green_from(
+                older_without_target, excluded=active_excluded
+            )
+            if SHA1_RE.fullmatch(fallback_p):
+                updated["last_ppu_green_sha"] = fallback_p
+        if updated["last_ppu_tested_sha"] in active_excluded:
+            updated["last_ppu_status"] = "fail"
     else:
         active_excluded = _collect_excluded_control_shas(updated)
         if updated["last_ppu_green_sha"] in active_excluded:
@@ -3450,7 +3497,7 @@ def advance_cursor(
             rec_cpu = "infra_error" if status == "infra_error" else "fail"
         elif (
             cpu_status == "not_run"
-            and status in ("pass", "deferred")
+            and status in ("pass", "deferred", "infra_error")
             and updated["last_cpu_green_sha"] == target_sha
             and updated["last_cpu_status"] == "pass"
         ):
@@ -3479,10 +3526,14 @@ def advance_cursor(
             if (
                 item.get("ppu_status") == "skipped"
                 and item.get("last_ppu_green_sha") == target_sha
-                and updated["last_ppu_status"] != "pass"
             ):
-                item["last_ppu_tested_sha"] = updated["last_ppu_tested_sha"]
-                item["last_ppu_result_status"] = "fail"
+                if updated["last_ppu_status"] != "pass":
+                    item["last_ppu_tested_sha"] = updated["last_ppu_tested_sha"]
+                    item["last_ppu_result_status"] = "fail"
+                elif updated["last_ppu_green_sha"] != target_sha:
+                    item["last_ppu_green_sha"] = updated["last_ppu_green_sha"]
+                    item["last_ppu_tested_sha"] = updated["last_ppu_tested_sha"]
+                    item["last_ppu_result_status"] = updated["last_ppu_status"]
             merged_history.append(item)
             if len(merged_history) >= 20:
                 break
@@ -8241,7 +8292,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_resolve.add_argument("--route-result", default="success")
     p_resolve.add_argument("--build-result", default="skipped")
     p_resolve.add_argument("--cpu-result", default="skipped")
+    p_resolve.add_argument("--ppu-job-result", default="")
     p_resolve.add_argument("--ppu-smoke-result", default="skipped")
+    p_resolve.add_argument("--ppu-smoke-outcome", default="")
+    p_resolve.add_argument(
+        "--ppu-cleanup-result",
+        "--ppu-cleanup-outcome",
+        dest="ppu_cleanup_result",
+        default="",
+    )
     p_resolve.add_argument("--rc-pin-result", default="skipped")
     p_resolve.add_argument("--rc-fast-result", default="skipped")
     p_resolve.add_argument("--rc-model-result", default="skipped")
@@ -8714,6 +8773,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "resolve-outcome":
+        smoke_arg = args.ppu_smoke_outcome.strip() or args.ppu_smoke_result.strip()
+        job_arg = args.ppu_job_result.strip() or (
+            args.ppu_smoke_result.strip() if args.ppu_smoke_outcome.strip() else ""
+        )
         resolved = evaluate_workflow_outcome(
             selected_gear=args.gear,
             target_sha=args.target_sha.strip(),
@@ -8724,7 +8787,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             route_result=args.route_result.strip(),
             build_result=args.build_result.strip(),
             cpu_result=args.cpu_result.strip(),
-            ppu_smoke_result=args.ppu_smoke_result.strip(),
+            ppu_smoke_result=smoke_arg,
+            ppu_cleanup_result=args.ppu_cleanup_result.strip(),
+            ppu_job_result=job_arg,
             rc_pin_result=args.rc_pin_result.strip(),
             rc_fast_result=args.rc_fast_result.strip(),
             rc_model_result=args.rc_model_result.strip(),
@@ -8804,6 +8869,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "infra_error",
         ):
             effective_cpu_status = str(cpu_meta["status"])
+        effective_ppu_status = args.ppu_status
+        if effective_ppu_status == "fail" and bisect_meta.get("bisect_status") in (
+            "baseline_control_failed",
+            "aborted_infra_error",
+        ):
+            effective_ppu_status = "infra_error"
         measured_stage = str(
             bisect_meta.get("stage") or cpu_meta.get("stage") or ""
         ).strip()
@@ -8906,7 +8977,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             runtime_image=args.runtime_image,
             rc_tag=effective_rc_tag,
             cpu_status=effective_cpu_status,
-            ppu_status=args.ppu_status,
+            ppu_status=effective_ppu_status,
             ppu_skip_reason=args.ppu_skip_reason,
             first_failing_sha=first_bad,
             last_good_sha=last_good,
@@ -8933,7 +9004,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rc_tag=effective_rc_tag,
                 status=effective_status,
                 cpu_status=effective_cpu_status,
-                ppu_status=args.ppu_status,
+                ppu_status=effective_ppu_status,
                 ppu_skip_reason=args.ppu_skip_reason,
                 patch_fingerprints=patch_fps,
                 superseded_probe_frontier=args.superseded_probe_frontier,

@@ -681,6 +681,8 @@ jobs:
     outputs:
       has_ppu_artifact: ${{ steps.ppu_meta.outputs.has_ppu_artifact }}
       ppu_artifact_name: ${{ steps.ppu_meta.outputs.ppu_artifact_name }}
+      smoke_outcome: ${{ steps.smoke.outcome }}
+      cleanup_outcome: ${{ steps.cleanup.outcome }}
     concurrency:
       group: upstream-post-merge-ppu-slot
       cancel-in-progress: false
@@ -847,6 +849,7 @@ jobs:
           retention-days: 7
 
       - name: Remove temporary runner directories
+        id: cleanup
         if: always()
         env:
           GIT_CONFIG_TEMP: ${{ steps.runtime.outputs.GIT_CONFIG_GLOBAL }}
@@ -1754,7 +1757,9 @@ jobs:
           ROUTE_RESULT: ${{ needs.route.result }}
           BUILD_RESULT: ${{ needs.build.result }}
           CPU_RESULT: ${{ needs.cpu-fast-check.result }}
-          PPU_SMOKE_RESULT: ${{ needs.ppu-probe-smoke.result }}
+          PPU_JOB_RESULT: ${{ needs.ppu-probe-smoke.result }}
+          PPU_SMOKE_RESULT: ${{ needs.ppu-probe-smoke.outputs.smoke_outcome || '' }}
+          PPU_CLEANUP_RESULT: ${{ needs.ppu-probe-smoke.outputs.cleanup_outcome || '' }}
           RC_PIN_RESULT: ${{ needs.rc-pin-ut.result }}
           RC_FAST_RESULT: ${{ needs.rc-fast-sanity.result }}
           RC_MODEL_RESULT: ${{ needs.rc-model-sanity.result }}
@@ -1786,7 +1791,9 @@ jobs:
             --route-result "${ROUTE_RESULT}" \
             --build-result "${BUILD_RESULT}" \
             --cpu-result "${CPU_RESULT}" \
+            --ppu-job-result "${PPU_JOB_RESULT}" \
             --ppu-smoke-result "${PPU_SMOKE_RESULT}" \
+            --ppu-cleanup-result "${PPU_CLEANUP_RESULT}" \
             --rc-pin-result "${RC_PIN_RESULT}" \
             --rc-fast-result "${RC_FAST_RESULT}" \
             --rc-model-result "${RC_MODEL_RESULT}" \
