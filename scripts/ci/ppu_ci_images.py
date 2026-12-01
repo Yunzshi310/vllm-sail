@@ -10,18 +10,50 @@ import re
 from pathlib import Path
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().with_name("ppu_ci_images.json")
+MAX_REPO_LENGTH = 255
 _REPO_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$")
-_HOST_PORT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$")
+_DOMAIN_LABEL_RE = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DOTTED_HOST_RE = re.compile(rf"^{_DOMAIN_LABEL_RE}(?:\.{_DOMAIN_LABEL_RE})+$")
+_SINGLE_HOST_RE = re.compile(rf"^{_DOMAIN_LABEL_RE}$")
+_PORT_RE = re.compile(r"^[1-9][0-9]{0,4}$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
+def _validate_registry_host(host_port: str) -> None:
+    if ":" in host_port:
+        host, port_str = host_port.rsplit(":", 1)
+        if not _PORT_RE.fullmatch(port_str) or int(port_str) > 65535:
+            raise ValueError(f"Invalid image registry port: {host_port!r}")
+        has_port = True
+    else:
+        host = host_port
+        has_port = False
+
+    if not host or len(host) > 253:
+        raise ValueError(f"Invalid image registry host: {host_port!r}")
+    if host == "localhost" or _DOTTED_HOST_RE.fullmatch(host):
+        return
+    if has_port and _SINGLE_HOST_RE.fullmatch(host):
+        return
+    raise ValueError(
+        f"Image must specify an explicit registry host (got {host_port!r})"
+    )
+
+
 def _validate_repo(repo: str) -> None:
-    if not repo or ".." in repo or "//" in repo or "@" in repo:
+    if (
+        not repo
+        or len(repo) > MAX_REPO_LENGTH
+        or ".." in repo
+        or "//" in repo
+        or "@" in repo
+    ):
         raise ValueError(f"Invalid image repository: {repo!r}")
     parts = repo.split("/")
-    if len(parts) < 2 or not _HOST_PORT_RE.fullmatch(parts[0]):
-        raise ValueError(f"Invalid image registry host: {repo!r}")
+    if len(parts) < 2:
+        raise ValueError(f"Invalid image repository path: {repo!r}")
+    _validate_registry_host(parts[0])
     if any(not _REPO_SEGMENT_RE.fullmatch(seg) for seg in parts[1:]):
         raise ValueError(f"Invalid image repository path: {repo!r}")
 
@@ -86,6 +118,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Append runtime_image=<ref> to a GITHUB_OUTPUT file",
     )
     parser.add_argument(
+        "--build-image-override",
+        type=str,
+        default=None,
+        help="Exact case-sensitive build_image override to authorize registry credentials",
+    )
+    parser.add_argument(
         "--github-env",
         type=Path,
         default=None,
@@ -102,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
     runtime_image = str(config["runtime_image"])
     if args.github_output is not None:
         _append_kv(args.github_output, "runtime_image", runtime_image)
+        if args.build_image_override is not None:
+            allow_creds = (
+                "true" if args.build_image_override in ("", runtime_image) else "false"
+            )
+            _append_kv(args.github_output, "allow_registry_credentials", allow_creds)
     if args.github_env is not None:
         _append_kv(args.github_env, "PPU_CI_RUNTIME_IMAGE", runtime_image)
     if args.print_runtime_image:

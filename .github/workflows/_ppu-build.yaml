@@ -60,6 +60,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       runtime_image: ${{ steps.images.outputs.runtime_image }}
+      allow_registry_credentials: ${{ steps.images.outputs.allow_registry_credentials }}
     steps:
       - name: Check out trusted CI image config
         if: github.event_name != 'pull_request'
@@ -82,7 +83,12 @@ jobs:
       - name: Load default CI runtime image
         id: images
         if: github.event_name != 'pull_request'
-        run: python3 -I scripts/ci/ppu_ci_images.py --github-output "$GITHUB_OUTPUT"
+        env:
+          BUILD_IMAGE_OVERRIDE: ${{ inputs.build_image }}
+        run: >-
+          python3 -I scripts/ci/ppu_ci_images.py
+          --github-output "$GITHUB_OUTPUT"
+          --build-image-override "$BUILD_IMAGE_OVERRIDE"
 
   build:
     name: PPU wheel build
@@ -105,11 +111,13 @@ jobs:
         username: >-
           ${{ github.repository == 'vllm-project/vllm-sail' &&
           (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
           (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
           secrets.ci_registry_username || '' }}
         password: >-
           ${{ github.repository == 'vllm-project/vllm-sail' &&
           (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
+          needs.resolve-image.outputs.allow_registry_credentials == 'true' &&
           (inputs.build_image == '' || (needs.resolve-image.outputs.runtime_image != '' && inputs.build_image == needs.resolve-image.outputs.runtime_image)) &&
           secrets.ci_registry_token || '' }}
     env:

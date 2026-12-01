@@ -195,11 +195,27 @@ jobs:
               throw new Error('Invalid schema in scripts/ci/ppu_ci_images.json');
             }
             const image = parsed.runtime_image;
+            const validHost = (hostPort) => {
+              let host = hostPort;
+              let hasPort = false;
+              if (hostPort.includes(':')) {
+                const idx = hostPort.lastIndexOf(':');
+                host = hostPort.slice(0, idx);
+                const portStr = hostPort.slice(idx + 1);
+                if (!/^[1-9][0-9]{0,4}$/.test(portStr) || Number(portStr) > 65535) return false;
+                hasPort = true;
+              }
+              if (!host || host.length > 253) return false;
+              if (host === 'localhost') return true;
+              const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+              if (new RegExp(`^${label}(?:\\.${label})+$`).test(host)) return true;
+              return hasPort && new RegExp(`^${label}$`).test(host);
+            };
             const validRepo = (repo) => {
-              if (!repo || repo.includes('..') || repo.includes('//') || repo.includes('@')) return false;
+              if (!repo || repo.length > 255 || repo.includes('..') || repo.includes('//') || repo.includes('@')) return false;
               const parts = repo.split('/');
               return parts.length >= 2
-                && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/.test(parts[0])
+                && validHost(parts[0])
                 && parts.slice(1).every((seg) => /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(seg));
             };
             let ok = Boolean(image) && !/[\s\x00-\x1f]/.test(image);
