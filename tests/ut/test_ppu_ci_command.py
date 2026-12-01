@@ -938,27 +938,35 @@ def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch():
     queued_old = run(799, sha=OLD, status="queued", conclusion=None)
     running_old = run(800, sha="d" * 40, status="in_progress", conclusion=None)
     done_old = run(798, sha="e" * 40, status="completed", conclusion="success")
+    new_queued = run(901, sha=SHA, status="queued", conclusion=None)
     control, gh, _ = command_setup(existing=[running_old, queued_old, done_old])
-    gh.add("POST", ROOT + "/actions/runs/800/cancel", http_error(503), {})
+    # 800 cancel hits two 503s before succeeding, AND status POST hits one 503 even after
+    # new run 901 is already visible on poll 1 -> poll loop continues until both succeed.
+    gh.add(
+        "POST", ROOT + "/actions/runs/800/cancel", http_error(503), http_error(503), {}
+    )
     gh.add("POST", ROOT + "/actions/runs/799/cancel", http_error(409))
-    gh.add("POST", ROOT + f"/statuses/{'d' * 40}", {})
+    gh.add("POST", ROOT + f"/statuses/{'d' * 40}", http_error(503), {})
     runs(
         gh,
         [running_old, queued_old, done_old],
-        [run(901, sha=SHA, status="queued", conclusion=None), running_old, queued_old],
+        [new_queued, running_old, queued_old],
+        [new_queued, running_old],
+        [new_queued],
     )
     control.command()
-    # Dispatch happened BEFORE cancelling old runs; 799 got 409 (already completed -> no status overwrite);
-    # 800 failed 503 initially and succeeded on the poll retry -> status set to Cancelled (superseded).
     dispatch_idx = gh.calls.index(gh.writes(DISPATCH)[0])
     cancel_800_calls = gh.writes("/actions/runs/800/cancel")
-    assert len(cancel_800_calls) == 2
+    assert len(cancel_800_calls) == 3
     assert gh.calls.index(cancel_800_calls[0]) > dispatch_idx
     assert not gh.writes("/actions/runs/798/cancel")
     assert not gh.writes(f"/statuses/{OLD}")
-    sup_status = gh.writes(f"/statuses/{'d' * 40}")[0][2]
+    status_d_calls = gh.writes(f"/statuses/{'d' * 40}")
+    assert len(status_d_calls) == 2
+    sup_status = status_d_calls[-1][2]
     assert sup_status["state"] == "error"
     assert sup_status["description"] == f"Cancelled (superseded by {SHA[:12]})"
+    assert f"PPU CI queued for {SHA[:12]}: {new_queued['html_url']}" in reply(gh)
     assert states(gh) == ["pending"]
 
 

@@ -20,19 +20,17 @@ WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/ut.yaml "
-    ".github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
-    ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
-    ".github/workflows/_ppu-upstream-reuse.yaml "
-    "scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
-    "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py "
-    "scripts/ci/ppu_native_fingerprint_compat.json "
+    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml "
+    ".github/workflows/_ppu-pin-ut.yaml .github/workflows/_ppu-model-tests.yaml "
+    ".github/workflows/_ppu-recipe-fast-sanity.yaml "
+    ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py "
+    "scripts/ci/ppu_wheel_donors.py scripts/ci/ppu_ci_images.json "
+    "scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
     "scripts/ci/ppu_e2e_recipe_sanity.sh scripts/ci/ppu_recipe.py "
-    "scripts/ci/ppu_recipe_runner.py "
-    "scripts/ci/ppu_runtime_container.sh scripts/ci/ppu_runtime_image.sh "
-    "scripts/ci/ppu_upstream_reuse.sh scripts/ci/ppu_image_stack.py "
-    "scripts/ci/ppu_wheel_manifest.py scripts/ci/ppu_ci_deps.sh "
-    "requirements/dev.txt requirements/ppu.txt setup.py "
+    "scripts/ci/ppu_recipe_runner.py scripts/ci/ppu_runtime_container.sh "
+    "scripts/ci/ppu_runtime_image.sh scripts/ci/ppu_upstream_reuse.sh "
+    "scripts/ci/ppu_image_stack.py scripts/ci/ppu_wheel_manifest.py "
+    "scripts/ci/ppu_ci_deps.sh requirements/dev.txt requirements/ppu.txt setup.py "
     "tests/conftest.py tests/__init__.py pyproject.toml "
     "tests/upstream_reuse/conftest.py tests/upstream_reuse/_reuse_harness.py "
     "tests/upstream_reuse/REUSE_MANIFEST.toml "
@@ -473,35 +471,45 @@ class Controller:
             f"/actions/workflows/{WORKFLOW}/dispatches",
             {"ref": self.default_branch, "inputs": inp},
         )
-        done, sup_msg = set(), f"Cancelled (superseded by {sha[:12]})"
+        done, need_st, sup_msg = set(), set(), f"Cancelled (superseded by {sha[:12]})"
 
         def supersede(items):
+            retry = False
             for old in items:
                 old_sha = TITLE.fullmatch(old["display_title"])[2]
                 if old["status"] == "completed" or old_sha == sha or old["id"] in done:
                     continue
                 try:
                     self.api("POST", f"/actions/runs/{old['id']}/cancel")
+                    done.add(old["id"])
+                    need_st.add(old_sha)
                 except Exception as exc:
                     if getattr(exc, "code", None) == 409:
                         done.add(old["id"])
-                    continue
-                done.add(old["id"])
-                best_effort(lambda s=old_sha: self.status(s, "error", sup_msg))
+                    else:
+                        retry = True
+            for s in list(need_st):
+                if best_effort(lambda x=s: (self.status(x, "error", sup_msg), True)[1]):
+                    need_st.discard(s)
+            return retry or bool(need_st)
 
-        supersede(all_runs)
+        pending_sup = supersede(all_runs)
         warning = f"Warning: running {behind} commits behind base. " if behind else ""
-        deadline = time.monotonic() + 30
+        queued_url, deadline = None, time.monotonic() + 30
         for _ in range(10):
             if time.monotonic() + 3 > deadline:
                 break
             self.sleep(3)
             polled = best_effort(lambda: self.find_runs(pr)) or []
-            supersede(polled)
+            pending_sup = supersede(polled)
             for run in polled:
                 m = TITLE.fullmatch(run["display_title"])
                 if (m[2], m[4]) == (sha, str(cid)):
-                    return warning + f"PPU CI queued for {sha[:12]}: {run['html_url']}"
+                    queued_url = run["html_url"]
+            if queued_url and not pending_sup:
+                break
+        if queued_url:
+            return warning + f"PPU CI queued for {sha[:12]}: {queued_url}"
         return warning + (
             f"Dispatch accepted; run link pending: {self.url}/actions/workflows/{WORKFLOW}"
         )
@@ -589,21 +597,14 @@ class Controller:
 
     def validate(self):
         inputs = self.inputs()
-        pr = self.api("GET", f"/pulls/{inputs['pr_number']}")
-        if pr["head"]["sha"] != inputs["head_sha"]:
+        h, pr = inputs["head_sha"], self.api("GET", f"/pulls/{inputs['pr_number']}")
+        if pr["head"]["sha"] != h:
             raise Rejected("PR head changed; use /ci run again.")
         self.authorize(pr, inputs["requester"])
-        self.status(
-            inputs["head_sha"],
-            "pending",
-            f"Running (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})",
-        )
-        skip = best_effort(lambda: self.skips_ppu(pr, inputs["head_sha"])) is True
-        reused = (
-            None
-            if skip
-            else best_effort(lambda: self.reusable_wheels(inputs["head_sha"]))
-        )
+        attempt = self.env.get("GITHUB_RUN_ATTEMPT", "1")
+        self.status(h, "pending", f"Running (attempt {attempt})")
+        skip = best_effort(lambda: self.skips_ppu(pr, h)) is True
+        reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""

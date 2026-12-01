@@ -3943,11 +3943,14 @@ def test_kernel_perf_workflow_reclaims_owned_containers_on_cancel_or_timeout(tmp
     )
     assert env_exports["PPU_CI_OWNED_CONTAINERS_FILE"] == outputs["owned_containers"]
 
-    # Simulate container created before step was killed without running subshell EXIT trap.
+    # Simulate container created before step was killed without running subshell EXIT trap,
+    # alongside a sibling job container in the same ppu-debug run (555, attempt 2, mode=pin-ut)
+    # and a foreign run container (999, attempt 1).
     owned_cid = "deadbeef1234" * 5 + "abcd"
+    sibling_cid = "112233445566" * 5 + "7788"
     foreign_cid = "cafebabe5678" * 5 + "ef01"
     Path(outputs["owned_containers"]).write_text(
-        f"vllm-sail-555-2-kernel-perf\n{owned_cid}\nvllm-sail-999-1-kernel-perf\n",
+        f"vllm-sail-555-2-kernel-perf\n{owned_cid}\nvllm-sail-555-2-pin-ut\n{sibling_cid}\nvllm-sail-999-1-kernel-perf\n",
         encoding="utf-8",
     )
     (Path(outputs["artifacts"]) / "container-id.txt").write_text(
@@ -3960,10 +3963,14 @@ def test_kernel_perf_workflow_reclaims_owned_containers_on_cancel_or_timeout(tmp
 printf '%s\\n' "$*" >> "{docker_log}"
 case "$1" in
   ps)
-    if [[ "$*" == *"io.vllm-sail.run-id=555"* ]]; then
+    if [[ "$*" == *"io.vllm-sail.run-id=555"* && "$*" == *"io.vllm-sail.mode=kernel-perf"* ]]; then
       echo "{owned_cid}"
-    elif [[ "$*" == *"name=^/vllm-sail-555-2-"* ]]; then
+    elif [[ "$*" == *"io.vllm-sail.run-id=555"* ]]; then
+      printf '%s\\n%s\\n' "{owned_cid}" "{sibling_cid}"
+    elif [[ "$*" == *"name=^/vllm-sail-555-2-kernel-perf$"* ]]; then
       echo "vllm-sail-555-2-kernel-perf"
+    elif [[ "$*" == *"name=^/vllm-sail-555-2-"* ]]; then
+      printf '%s\\n%s\\n' "vllm-sail-555-2-kernel-perf" "vllm-sail-555-2-pin-ut"
     fi
     exit 0
     ;;
@@ -3980,14 +3987,14 @@ case "$1" in
   inspect)
     target="${{@: -1}}"
     if [[ "$target" == "{foreign_cid}" ]]; then
-      echo "999:1:/vllm-sail-999-1-kernel-perf"
+      echo "999:1:kernel-perf:/vllm-sail-999-1-kernel-perf"
       exit 0
     fi
-    if [[ "${{FAIL_RM:-0}}" == "1" ]]; then
-      echo "{owned_cid}"
+    if [[ "$target" == "{sibling_cid}" ]]; then
+      echo "555:2:pin-ut:/vllm-sail-555-2-pin-ut"
       exit 0
     fi
-    echo "555:2:/vllm-sail-555-2-kernel-perf"
+    echo "555:2:kernel-perf:/vllm-sail-555-2-kernel-perf"
     exit 0
     ;;
 esac
@@ -4011,6 +4018,9 @@ exit 0
     assert f"stop --time=2 {owned_cid}" in calls
     assert f"rm --force {owned_cid}" in calls
     assert "rm --force vllm-sail-555-2-kernel-perf" in calls
+    assert "555-2-pin-ut" not in calls
+    assert f"stop --time=2 {sibling_cid}" not in calls
+    assert f"rm --force {sibling_cid}" not in calls
     assert "999-1" not in calls
     assert not Path(outputs["owned_containers"]).exists()
 

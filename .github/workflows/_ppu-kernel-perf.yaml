@@ -173,9 +173,9 @@ jobs:
         run: |
           run_id="${GITHUB_RUN_ID:-}"
           run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
-          own_prefix=""
+          own_name=""
           if [[ "${run_id}" =~ ^[A-Za-z0-9_.-]+$ && "${run_attempt}" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-            own_prefix="vllm-sail-${run_id}-${run_attempt}-"
+            own_name="vllm-sail-${run_id}-${run_attempt}-kernel-perf"
           fi
 
           targets=()
@@ -191,32 +191,35 @@ jobs:
             targets+=("${candidate}")
           }
 
+          add_verified_cid() {
+            local tok="${1:-}" inspect_out=""
+            [[ "${tok}" =~ ^[0-9a-f]{12,64}$ && -n "${own_name}" ]] || return 0
+            inspect_out="$(docker inspect --format '{{index .Config.Labels "io.vllm-sail.run-id"}}:{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{index .Config.Labels "io.vllm-sail.mode"}}:{{.Name}}' "${tok}" 2>/dev/null || true)"
+            if [[ "${inspect_out}" == "${run_id}:${run_attempt}:kernel-perf:"* || "${inspect_out}" == *":/${own_name}" ]]; then
+              add_target "${tok}"
+            fi
+          }
+
           if [[ -n "${OWNED_CONTAINERS_FILE:-}" && ! -L "${OWNED_CONTAINERS_FILE}" && -f "${OWNED_CONTAINERS_FILE}" ]]; then
             while IFS= read -r line || [[ -n "${line}" ]]; do
               tok="$(printf '%s' "${line}" | tr -d '[:space:]')"
               [[ -n "${tok}" ]] || continue
               if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ ]]; then
-                add_target "${tok}"
-              elif [[ -n "${own_prefix}" && "${tok}" == "${own_prefix}"* && "${tok}" =~ ^vllm-sail-[A-Za-z0-9_.-]+$ ]]; then
+                add_verified_cid "${tok}"
+              elif [[ -n "${own_name}" && "${tok}" == "${own_name}" ]]; then
                 add_target "${tok}"
               fi
             done < "${OWNED_CONTAINERS_FILE}"
           fi
 
           cid_file="${ARTIFACT_DIR:-}/container-id.txt"
-          if [[ -n "${ARTIFACT_DIR:-}" && ! -L "${cid_file}" && -f "${cid_file}" && -n "${own_prefix}" ]]; then
-            tok="$(tr -d '[:space:]' < "${cid_file}" 2>/dev/null || true)"
-            if [[ "${tok}" =~ ^[0-9a-f]{12,64}$ ]]; then
-              inspect_out="$(docker inspect --format '{{index .Config.Labels "io.vllm-sail.run-id"}}:{{index .Config.Labels "io.vllm-sail.run-attempt"}}:{{.Name}}' "${tok}" 2>/dev/null || true)"
-              if [[ "${inspect_out}" == "${run_id}:${run_attempt}:"* || "${inspect_out}" == *":/${own_prefix}"* ]]; then
-                add_target "${tok}"
-              fi
-            fi
+          if [[ -n "${ARTIFACT_DIR:-}" && ! -L "${cid_file}" && -f "${cid_file}" ]]; then
+            add_verified_cid "$(tr -d '[:space:]' < "${cid_file}" 2>/dev/null || true)"
           fi
 
-          if [[ -n "${own_prefix}" ]]; then
-            add_target "${own_prefix}kernel-perf"
-            if ps_by_label="$(docker ps -aq --filter "label=io.vllm-sail.run-id=${run_id}" --filter "label=io.vllm-sail.run-attempt=${run_attempt}" 2>/dev/null)"; then
+          if [[ -n "${own_name}" ]]; then
+            add_target "${own_name}"
+            if ps_by_label="$(docker ps -aq --filter "label=io.vllm-sail.run-id=${run_id}" --filter "label=io.vllm-sail.run-attempt=${run_attempt}" --filter "label=io.vllm-sail.mode=kernel-perf" 2>/dev/null)"; then
               while IFS= read -r cid || [[ -n "${cid}" ]]; do
                 cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
                 if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
@@ -224,7 +227,7 @@ jobs:
                 fi
               done <<< "${ps_by_label}"
             fi
-            if ps_by_name="$(docker ps -aq --filter "name=^/${own_prefix}" 2>/dev/null)"; then
+            if ps_by_name="$(docker ps -aq --filter "name=^/${own_name}$" 2>/dev/null)"; then
               while IFS= read -r cid || [[ -n "${cid}" ]]; do
                 cid="$(printf '%s' "${cid}" | tr -d '[:space:]')"
                 if [[ "${cid}" =~ ^([0-9A-Fa-f]{12,64}|[A-Za-z0-9_.-]{1,128})$ ]]; then
