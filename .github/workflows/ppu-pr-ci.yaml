@@ -22,8 +22,7 @@ cache-mode: none
 
 concurrency:
   group: ppu-pr-ci-${{ inputs.pr_number }}
-  cancel-in-progress: false
-  queue: max
+  cancel-in-progress: true
 
 jobs:
   validate:

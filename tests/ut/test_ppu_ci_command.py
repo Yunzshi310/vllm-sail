@@ -831,6 +831,7 @@ def executor_setup(inputs=None, needs=None):
     gh.add("POST", ROOT + COMMENTS, {})
     gh.add("GET", ROOT, {"default_branch": "main"})
     gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", status="success")
+    gh.page(RUNS, [], "workflow_runs", event="workflow_dispatch", branch="main")
     return control, gh, sleeps
 
 
@@ -931,6 +932,47 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     assert status["target_url"].endswith("/900/attempts/2")
     assert MARKER in reply(gh)
     assert status["description"] in reply(gh) and status["target_url"] in reply(gh)
+    assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
+
+
+@pytest.mark.parametrize(
+    "newer_runs,expects_status,expected_desc",
+    [
+        ([{"same_sha": True, "id": 901}], False, "Cancelled (superseded) (attempt 2)"),
+        ([{"same_sha": True, "id": 900}], True, "Cancelled (attempt 2)"),
+        ([{"same_sha": False, "id": 901}], True, "Cancelled (attempt 2)"),
+    ],
+)
+def test_report_cancelled_preserves_newer_same_sha_status_only(
+    newer_runs, expects_status, expected_desc
+):
+    control, gh, _ = executor_setup(
+        needs={
+            "validate": {"result": "success"},
+            "cpu": {"result": "cancelled"},
+            "ppu": {"result": "cancelled"},
+        }
+    )
+    gh.page(
+        RUNS,
+        [
+            run(
+                item["id"],
+                sha=SHA if item["same_sha"] else OLD,
+                status="in_progress",
+                conclusion=None,
+            )
+            for item in newer_runs
+        ],
+        "workflow_runs",
+        event="workflow_dispatch",
+        branch="main",
+    )
+    control.report()
+    assert bool(gh.writes(f"/statuses/{SHA}")) is expects_status
+    if expects_status:
+        assert gh.writes(f"/statuses/{SHA}")[0][2]["description"] == expected_desc
+    assert expected_desc in reply(gh)
     assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
 
 

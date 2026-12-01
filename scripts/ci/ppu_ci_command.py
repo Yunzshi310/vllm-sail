@@ -334,14 +334,15 @@ class Controller:
             if source_matches and self.trees_match(
                 run["head_sha"],
                 self.env["GITHUB_SHA"],
-                lambda path: path in CI_REUSE_FILES
-                or path.startswith(CI_REUSE_PREFIXES),
+                lambda path: (
+                    path in CI_REUSE_FILES or path.startswith(CI_REUSE_PREFIXES)
+                ),
             ):
                 return "full", str(run["id"]), source
         return "none", "", ""
 
-    def find_runs(self, pr=None, head_sha=None, *, limit=10, page_size=100):
-        query = (
+    def find_runs(self, pr=None, head_sha=None, *, limit=10, page_size=100, **extra):
+        query = extra or (
             {"created": ">=" + pr["created_at"][:10]} if pr else {"status": "success"}
         )
         found = []
@@ -598,25 +599,30 @@ class Controller:
             )
 
     def report(self):
-        inputs = self.inputs()
-        needs = json.loads(self.env["NEEDS"])
-        results = {
-            stage: needs.get(stage, {}).get("result")
-            for stage in ("validate", "cpu", "ppu")
-        }
+        inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
+        stages = ("validate", "cpu", "ppu")
+        results = {s: needs.get(s, {}).get("result") for s in stages}
         skipped = needs.get("validate", {}).get("outputs", {}).get("skip_ppu") == "true"
-        state, description = "success", "Passed"
-        if skipped and all(result == "success" for result in results.values()):
+        state, description, superseded = "success", "Passed", False
+        if skipped and all(r == "success" for r in results.values()):
             description = "Passed (PPU skipped: no PPU-impacting changes)"
         if "cancelled" in results.values():
-            state, description = "error", "Cancelled"
-        elif any(result != "success" for result in results.values()):
-            stage = next(
-                stage for stage, result in results.items() if result != "success"
+            pr_stub = {"number": int(inputs["pr_number"])}
+            runs = best_effort(
+                lambda: self.find_runs(
+                    pr_stub, inputs["head_sha"], limit=1, branch=self.default_branch
+                )
             )
+            run_id = int(self.env["GITHUB_RUN_ID"])
+            superseded = any(r["id"] > run_id for r in runs or ())
+            state = "error"
+            description = "Cancelled (superseded)" if superseded else "Cancelled"
+        elif any(r != "success" for r in results.values()):
+            stage = next(s for s, r in results.items() if r != "success")
             state, description = "failure", f"{stage} failed"
         description += f" (attempt {self.env.get('GITHUB_RUN_ATTEMPT', '1')})"
-        self.status(inputs["head_sha"], state, description)
+        if not superseded:
+            self.status(inputs["head_sha"], state, description)
 
         def comment():
             number, cid = inputs["pr_number"], inputs["comment_id"]

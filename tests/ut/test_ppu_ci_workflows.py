@@ -171,8 +171,7 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
     assert config["cache-mode"] == "none"
     assert config["concurrency"] == {
         "group": "ppu-pr-ci-${{ inputs.pr_number }}",
-        "cancel-in-progress": False,
-        "queue": "max",
+        "cancel-in-progress": True,
     }
     assert set(config["jobs"]) == {"validate", "cpu", "ppu", "report"}
 
@@ -3865,12 +3864,27 @@ def test_perf_regression_is_weekly_and_has_no_update_baseline():
     config = workflow("perf-regression.yaml")
     assert config[True]["schedule"] == [{"cron": "0 20 * * 1"}]
     assert "workflow_dispatch" in config[True]
-    dispatch_inputs = config[True]["workflow_dispatch"]["inputs"]
+    dispatch_inputs = (config[True]["workflow_dispatch"] or {}).get("inputs") or {}
     assert "update_baseline" not in dispatch_inputs
-    # The extra_env should not contain UPDATE_BASELINE
+    assert config["concurrency"] == {
+        "group": "perf-regression-${{ github.ref }}",
+        "cancel-in-progress": True,
+    }
     perf_text = (WORKFLOWS / "perf-regression.yaml").read_text()
     assert "UPDATE_BASELINE" not in perf_text
     assert "update-baseline" not in perf_text.lower().replace("update_baseline", "")
+    for legacy_token in (
+        "k8s-runner-group-cpu-thead",
+        "ppu-scheduler-action",
+    ):
+        assert legacy_token not in perf_text, legacy_token
+    assert set(config["jobs"]["perf"]) == {
+        "name",
+        "needs",
+        "uses",
+        "permissions",
+        "with",
+    }
 
 
 def test_perf_regression_script_has_no_update_baseline():
