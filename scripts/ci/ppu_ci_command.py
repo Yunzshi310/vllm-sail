@@ -471,27 +471,32 @@ class Controller:
             f"/actions/workflows/{WORKFLOW}/dispatches",
             {"ref": self.default_branch, "inputs": inp},
         )
-        done, need_st, sup_msg = set(), set(), f"Cancelled (superseded by {sha[:12]})"
+        done, need_cancel, need_st = set(), {}, set()
+        sup_msg = f"Cancelled (superseded by {sha[:12]})"
 
         def supersede(items):
-            retry = False
             for old in items:
-                old_sha = TITLE.fullmatch(old["display_title"])[2]
-                if old["status"] == "completed" or old_sha == sha or old["id"] in done:
+                rid, old_sha = old["id"], TITLE.fullmatch(old["display_title"])[2]
+                if old_sha == sha or rid in done:
                     continue
+                if old["status"] == "completed":
+                    done.add(rid)
+                    need_cancel.pop(rid, None)
+                else:
+                    need_cancel[rid] = old_sha
+            for rid, old_sha in list(need_cancel.items()):
                 try:
-                    self.api("POST", f"/actions/runs/{old['id']}/cancel")
-                    done.add(old["id"])
+                    self.api("POST", f"/actions/runs/{rid}/cancel")
                     need_st.add(old_sha)
                 except Exception as exc:
-                    if getattr(exc, "code", None) == 409:
-                        done.add(old["id"])
-                    else:
-                        retry = True
+                    if getattr(exc, "code", None) != 409:
+                        continue
+                done.add(rid)
+                need_cancel.pop(rid)
             for s in list(need_st):
                 if best_effort(lambda x=s: (self.status(x, "error", sup_msg), True)[1]):
                     need_st.discard(s)
-            return retry or bool(need_st)
+            return bool(need_cancel or need_st)
 
         pending_sup = supersede(all_runs)
         warning = f"Warning: running {behind} commits behind base. " if behind else ""
@@ -567,13 +572,10 @@ class Controller:
             or pr.get("draft")
         ):
             return
-        login = pr["user"]["login"]
-        tag = "<!-- ppu-ci-authorized -->"
-        if (
-            login.lower() in self.trusted
-            or self.can_write(login)
-            or self.find_comment(pr["number"], tag)
-        ):
+        login, tag = pr["user"]["login"], "<!-- ppu-ci-authorized -->"
+        if login.lower() in self.trusted or self.can_write(login):
+            return
+        if self.find_comment(pr["number"], tag):
             return
         body = f"{tag}\n@{login}: {HELP}. New commits require `/ci run`. `--allow-stale` permits running behind the base branch. Bare CPU UT and the remaining runtime/source UT run with `/ci run`."
         self.api("POST", f"/issues/{pr['number']}/comments", {"body": body})

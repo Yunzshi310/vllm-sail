@@ -934,25 +934,36 @@ def test_report_mapping_and_finishes_old_sha_without_reauthorization(
     assert not any("/pulls/" in c[1] or "/collaborators/" in c[1] for c in gh.calls)
 
 
-def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch():
+@pytest.mark.parametrize("intervening_list_503", [False, True])
+def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch(
+    intervening_list_503,
+):
     queued_old = run(799, sha=OLD, status="queued", conclusion=None)
     running_old = run(800, sha="d" * 40, status="in_progress", conclusion=None)
     done_old = run(798, sha="e" * 40, status="completed", conclusion="success")
     new_queued = run(901, sha=SHA, status="queued", conclusion=None)
     control, gh, _ = command_setup(existing=[running_old, queued_old, done_old])
     # 800 cancel hits two 503s before succeeding, AND status POST hits one 503 even after
-    # new run 901 is already visible on poll 1 -> poll loop continues until both succeed.
+    # new run 901 is visible on poll 1 and poll 2's run-list GET itself fails with 503.
     gh.add(
         "POST", ROOT + "/actions/runs/800/cancel", http_error(503), http_error(503), {}
     )
     gh.add("POST", ROOT + "/actions/runs/799/cancel", http_error(409))
     gh.add("POST", ROOT + f"/statuses/{'d' * 40}", http_error(503), {})
-    runs(
-        gh,
-        [running_old, queued_old, done_old],
-        [new_queued, running_old, queued_old],
-        [new_queued, running_old],
-        [new_queued],
+    snapshot = {"workflow_runs": [new_queued, running_old, queued_old]}
+    gh.add(
+        "GET",
+        ROOT + RUNS,
+        {"workflow_runs": [running_old, queued_old, done_old]},
+        snapshot,
+        http_error(503) if intervening_list_503 else snapshot,
+        {"workflow_runs": [new_queued]},
+        params={
+            "event": "workflow_dispatch",
+            "created": ">=2026-10-01",
+            "per_page": 100,
+            "page": 1,
+        },
     )
     control.command()
     dispatch_idx = gh.calls.index(gh.writes(DISPATCH)[0])
@@ -968,6 +979,24 @@ def test_run_supersedes_prior_sha_active_runs_only_after_admitted_launch():
     assert sup_status["description"] == f"Cancelled (superseded by {SHA[:12]})"
     assert f"PPU CI queued for {SHA[:12]}: {new_queued['html_url']}" in reply(gh)
     assert states(gh) == ["pending"]
+
+
+def test_run_supersede_drops_pending_cancel_when_poll_observes_completion():
+    running_old = run(800, sha=OLD, status="in_progress", conclusion=None)
+    completed_old = run(800, sha=OLD, status="completed", conclusion="success")
+    new_queued = run(901, sha=SHA, status="queued", conclusion=None)
+    control, gh, sleeps = command_setup(existing=[running_old])
+    gh.add("POST", ROOT + "/actions/runs/800/cancel", http_error(503))
+    runs(
+        gh,
+        [running_old],
+        [new_queued, completed_old],
+    )
+    control.command()
+    assert len(gh.writes("/actions/runs/800/cancel")) == 1
+    assert not gh.writes(f"/statuses/{OLD}")
+    assert len(sleeps) == 1
+    assert f"PPU CI queued for {SHA[:12]}: {new_queued['html_url']}" in reply(gh)
 
 
 @pytest.mark.parametrize("failure_mode", ["behind", "launch_http_500"])
