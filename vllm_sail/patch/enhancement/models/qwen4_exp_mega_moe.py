@@ -56,8 +56,6 @@ from vllm.platforms import current_platform
 
 from vllm_sail.patch.utils import PATCH_MARKER, patch
 
-_AFFECTED = ">=0.34.0,<0.35.0"
-
 _MODULE = "vllm.models.qwen4_exp.nvidia.model"
 _INIT_TARGET = f"{_MODULE}.Qwen4ExpSparseMoeBlock.__init__"
 _FORWARD_TARGET = f"{_MODULE}.Qwen4ExpSparseMoeBlock.forward"
@@ -124,7 +122,6 @@ def _make_expert_load_weights(experts):
         "The qwen4-max MXFP4 checkpoint (1x32 UE8M0, verified m890-57) "
         "loads through the experts' shard-id weight loader."
     ),
-    affected_versions=_AFFECTED,
     remove_when=(
         "vLLM Qwen4Exp gains a use_native_mega_moe branch equivalent to "
         "DeepSeek V4's _init_mega_moe_experts."
@@ -301,7 +298,6 @@ _upstream_init = getattr(moe_block_init, PATCH_MARKER)[_INIT_TARGET]
         "(sqrtsoftplus/sigmoid only). Route with the standard fused top-k, "
         "then launch the MegaMoE experts with the shared expert attached."
     ),
-    affected_versions=_AFFECTED,
     remove_when=(
         "vLLM Qwen4Exp gains a MegaMoE forward equivalent to DeepSeek V4's "
         "use_native_mega_moe branch, or bf16_mega_gate supports softmax "
