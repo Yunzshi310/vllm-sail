@@ -224,22 +224,22 @@ jobs:
           import json
           import os
           import sys
-          from pathlib import Path
 
           paths = json.loads(os.environ["CHANGED_FILES_JSON"])
           if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
               raise SystemExit("Invalid CHANGED_FILES_JSON")
-          Path(sys.argv[1]).write_text(
-              "\n".join(paths) + ("\n" if paths else ""), encoding="utf-8"
-          )
-          trusted = Path(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+          with open(sys.argv[1], "w", encoding="utf-8") as handle:
+              handle.write("\n".join(paths) + ("\n" if paths else ""))
+          trusted = sys.argv[2] if len(sys.argv) > 2 else ""
           allowed = False
-          if paths and trusted is not None and trusted.is_file():
+          if paths and trusted and os.path.isfile(trusted):
               spec = importlib.util.spec_from_file_location("_trusted_select", trusted)
-              mod = importlib.util.module_from_spec(spec)
-              assert spec.loader is not None
-              spec.loader.exec_module(mod)
-              allowed = bool(mod.is_asset_only_changed_files(paths))
+              if spec is not None and spec.loader is not None:
+                  mod = importlib.util.module_from_spec(spec)
+                  spec.loader.exec_module(mod)
+                  checker = getattr(mod, "is_asset_only_changed_files", None)
+                  if callable(checker):
+                      allowed = bool(checker(paths))
           print("true" if allowed else "false")
           PY
           )"

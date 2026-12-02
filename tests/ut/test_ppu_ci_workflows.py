@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import ast
 import hashlib
 import itertools
 import json
@@ -8,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import textwrap
 import types
 from pathlib import Path
 
@@ -4878,3 +4880,164 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         text=True,
     )
     assert res_nonempty_gate.returncode != 0
+
+
+def _assert_python36_host_compat(source: str, *, filename: str) -> None:
+    tree = ast.parse(source, filename=filename, feature_version=(3, 6))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            assert all(alias.name != "annotations" for alias in node.names), (
+                f"{filename}:{node.lineno}: from __future__ import annotations is unsupported on Python 3.6"
+            )
+        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            for sub in ast.walk(node.annotation):
+                assert not isinstance(sub, ast.Subscript), (
+                    f"{filename}:{node.lineno}: PEP 585 variable annotation requires Python >= 3.9"
+                )
+                assert not (
+                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                ), (
+                    f"{filename}:{node.lineno}: PEP 604 union annotation requires Python >= 3.10"
+                )
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            posonly = getattr(node.args, "posonlyargs", [])
+            assert not posonly, (
+                f"{filename}:{node.lineno}: positional-only '/' requires Python >= 3.8"
+            )
+            annotations = [
+                arg.annotation
+                for arg in [
+                    *posonly,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                if arg.annotation is not None
+            ]
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                annotations.append(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                annotations.append(node.args.kwarg.annotation)
+            if node.returns is not None:
+                annotations.append(node.returns)
+            for ann in annotations:
+                for sub in ast.walk(ann):
+                    assert not isinstance(sub, ast.Subscript), (
+                        f"{filename}:{node.lineno}: PEP 585 signature annotation requires Python >= 3.9"
+                    )
+                    assert not (
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                    ), (
+                        f"{filename}:{node.lineno}: PEP 604 union annotation requires Python >= 3.10"
+                    )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("isinstance", "issubclass")
+            and len(node.args) >= 2
+        ):
+            for sub in ast.walk(node.args[1]):
+                assert not (
+                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                ), (
+                    f"{filename}:{node.lineno}: PEP 604 union in {node.func.id}() requires Python >= 3.10"
+                )
+        if isinstance(node, ast.Attribute) and node.attr in (
+            "removeprefix",
+            "removesuffix",
+        ):
+            raise AssertionError(
+                f"{filename}:{node.lineno}: str.{node.attr} requires Python >= 3.9"
+            )
+
+
+def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
+    build_jobs, tmp_path
+):
+    selector_path = ROOT / "scripts/ci/ppu_e2e_select.py"
+    _assert_python36_host_compat(
+        selector_path.read_text(encoding="utf-8"), filename=str(selector_path)
+    )
+
+    recipe_matrix_step = next(
+        s
+        for s in build_jobs["runtime-image"]["steps"]
+        if s.get("id") == "recipe_matrix"
+    )
+    fast_publish_step = next(
+        s
+        for s in workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+        if s.get("id") == "publish"
+    )
+    heredoc_targets = [
+        (
+            "ppu-build-and-test.yaml::runtime-image::recipe_matrix",
+            recipe_matrix_step["run"],
+        ),
+        ("ppu-build-and-test.yaml::gate", build_jobs["gate"]["steps"][0]["run"]),
+        ("_ppu-recipe-fast-sanity.yaml::sanity::publish", fast_publish_step["run"]),
+    ]
+    extracted_snippets = {}
+    for label, script in heredoc_targets:
+        matches = list(re.finditer(r"<<'(PY|PYTHON)'\n(.*?)\n[ \t]*\1", script, re.S))
+        assert matches, f"Expected inline python heredoc in {label}"
+        for idx, match in enumerate(matches):
+            snippet = textwrap.dedent(match.group(2))
+            _assert_python36_host_compat(snippet, filename=f"{label}[{idx}]")
+            extracted_snippets.setdefault(label, snippet)
+
+    # Importing trusted ppu_e2e_select.py on the PPU host must work without PyYAML.
+    import_check = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                "sys.modules['yaml'] = None; "
+                "spec = importlib.util.spec_from_file_location('_trusted_select', sys.argv[1]); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod); "
+                "assert mod.is_asset_only_changed_files(['tests/ppu/policy/models/glm-5.3-decode.yaml']) is True; "
+                "assert mod.is_asset_only_changed_files(['vllm_sail/platform.py']) is False"
+            ),
+            str(selector_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert import_check.returncode == 0, import_check.stderr
+
+    # Replay the exact embedded snippet from Resolve fast sanity matrix.
+    preflight_snippet = extracted_snippets[
+        "ppu-build-and-test.yaml::runtime-image::recipe_matrix"
+    ]
+    interpreters = [sys.executable]
+    py36 = shutil.which("python3.6")
+    if py36:
+        interpreters.append(py36)
+
+    cases = [
+        (
+            '["tests/ppu/policy/models/glm-5.3-decode.yaml"]',
+            "true\n",
+            "tests/ppu/policy/models/glm-5.3-decode.yaml\n",
+        ),
+        (
+            '["vllm_sail/platform.py"]',
+            "false\n",
+            "vllm_sail/platform.py\n",
+        ),
+    ]
+    for interp in interpreters:
+        for idx, (changed_json, expected_stdout, expected_file) in enumerate(cases):
+            changed_out = tmp_path / f"changed-{Path(interp).name}-{idx}.txt"
+            res = subprocess.run(
+                [interp, "-I", "-", str(changed_out), str(selector_path)],
+                input=preflight_snippet,
+                env={**os.environ, "CHANGED_FILES_JSON": changed_json},
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, res.stderr
+            assert res.stdout == expected_stdout
+            assert changed_out.read_text(encoding="utf-8") == expected_file

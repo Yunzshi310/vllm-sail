@@ -27,27 +27,24 @@ and TP/DP/EP layout, and a mismatch fails the selection instead of silently
 keeping both runs.
 """
 
-from __future__ import annotations
-
 import json
 import sys
-from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 CI_DIR = Path(__file__).resolve().parent
 REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
-SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
+SINGLE_NODE_MAX_DEVICES_BY_HARDWARE = {
     "zhenwu_m890": 8,
 }
-NEUTRAL_COMPANION_PREFIXES: tuple[str, ...] = (
+NEUTRAL_COMPANION_PREFIXES = (
     "docs/",
     ".github/ISSUE_TEMPLATE/",
     "LICENSES/",
     ".agents/",
     "tests/ut/",
 )
-NEUTRAL_COMPANION_FILES: frozenset[str] = frozenset(
+NEUTRAL_COMPANION_FILES = frozenset(
     {
         ".github/CODEOWNERS",
         ".github/SECURITY.md",
@@ -70,7 +67,7 @@ NEUTRAL_COMPANION_FILES: frozenset[str] = frozenset(
         "tests/ppu/README.md",
     }
 )
-_MODEL_CODE_PREFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
+_MODEL_CODE_PREFIXES = (
     (
         "DeepSeek-V4.1",
         (
@@ -159,7 +156,7 @@ def _category(entry: dict) -> str:
     return entry.get("category", "smoke")
 
 
-def _select(catalog: list[dict], models: str, category: str) -> list[dict]:
+def _select(catalog: list, models: str, category: str) -> list:
     by_key = {entry["key"]: entry for entry in catalog}
     requested = [item.strip() for item in models.split(",") if item.strip()]
     unknown = [key for key in requested if key not in by_key]
@@ -172,7 +169,7 @@ def _select(catalog: list[dict], models: str, category: str) -> list[dict]:
     return [entry for entry in entries if _category(entry) == category]
 
 
-def build_matrix(catalog: list[dict], models: str) -> dict:
+def build_matrix(catalog: list, models: str) -> dict:
     """Return smoke entries plus the aliases default-branch callers read."""
     include = []
     for entry in _select(catalog, models, "smoke"):
@@ -192,7 +189,7 @@ def build_matrix(catalog: list[dict], models: str) -> dict:
     return {"include": include}
 
 
-def build_accuracy_matrix(catalog: list[dict], models: str) -> dict:
+def build_accuracy_matrix(catalog: list, models: str) -> dict:
     """Return the evaluator matrix for accuracy catalog entries only.
 
     Two identifiers travel with every entry:
@@ -236,9 +233,9 @@ def _recipe_entries(
     models: str,
     tier: str,
     *,
-    hardware: str | None = "zhenwu_m890",
-    max_devices: int | None = None,
-) -> Iterator[tuple[dict, list[str], dict]]:
+    hardware="zhenwu_m890",
+    max_devices=None,
+):
     if str(CI_DIR) not in sys.path:
         sys.path.insert(0, str(CI_DIR))
     import ppu_recipe
@@ -366,7 +363,7 @@ def _probe_targets_policy(
 
 
 def _is_asset_touched(
-    entry: dict, pol_doc: dict, resolved: dict, substantive: set[str]
+    entry: dict, pol_doc: dict, resolved: dict, substantive: set
 ) -> bool:
     slug = entry["key"]
     rec_rel = entry["recipe_path"]
@@ -385,14 +382,13 @@ def _is_asset_touched(
     )
 
 
-def _partition_changed_files(
-    changed_files: Sequence[str] | None,
-) -> tuple[set[str], bool]:
-    normalized = {
-        norm
-        for p in (changed_files or ())
-        if isinstance(p, str) and (norm := _normalize_repo_path(p))
-    }
+def _partition_changed_files(changed_files) -> tuple:
+    normalized = set()
+    for raw in changed_files or ():
+        if isinstance(raw, str):
+            norm = _normalize_repo_path(raw)
+            if norm:
+                normalized.add(norm)
     substantive = {p for p in normalized if not _is_neutral_companion(p)}
     asset_only = bool(substantive) and all(
         _is_model_scoped_test_asset(p) for p in substantive
@@ -400,7 +396,7 @@ def _partition_changed_files(
     return substantive, asset_only
 
 
-def is_asset_only_changed_files(changed_files: Sequence[str] | None) -> bool:
+def is_asset_only_changed_files(changed_files) -> bool:
     """Return True when every substantive changed path is a model-scoped test asset."""
     _, asset_only = _partition_changed_files(changed_files)
     return asset_only
@@ -410,9 +406,9 @@ def build_recipe_matrix(
     models: str,
     tier: str = "fast_sanity",
     *,
-    hardware: str | None = "zhenwu_m890",
-    max_devices: int | None = None,
-    changed_files: Sequence[str] | None = None,
+    hardware="zhenwu_m890",
+    max_devices=None,
+    changed_files=None,
     include_all: bool = False,
 ) -> dict:
     """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
@@ -429,7 +425,7 @@ def build_recipe_matrix(
 
     substantive, asset_only = _partition_changed_files(changed_files)
 
-    include: list[dict] = []
+    include = []
     for entry, _, resolved in runnable:
         pol_doc = ppu_recipe._load_yaml(REPO_ROOT / entry["policy_path"])
         is_pr_default = pol_doc["tiers"]["fast_sanity"].get("pr_default", True)
@@ -451,7 +447,7 @@ def build_recipe_matrix(
     return {"include": include}
 
 
-def _parallelism(flags: list[str]) -> tuple[int, int, bool]:
+def _parallelism(flags: list) -> tuple:
     from ppu_recipe import _parse_flag_entries
 
     values = {name: value for name, value, _ in _parse_flag_entries(flags)}
@@ -462,11 +458,11 @@ def _parallelism(flags: list[str]) -> tuple[int, int, bool]:
     )
 
 
-def scheduled_legacy_accuracy_cases(selected: list[dict]) -> list[str]:
+def scheduled_legacy_accuracy_cases(selected: list) -> list:
     """Keep legacy cases not covered by the scheduled default Recipe matrix."""
     catalog = build_accuracy_matrix(json.loads(CATALOG.read_text()), "")["include"]
     by_case = {entry["case_id"]: entry for entry in catalog}
-    replacements: dict[str, str] = {}
+    replacements = {}
     for recipe, case_ids, resolved in _recipe_entries("", "model_sanity"):
         slug = recipe["key"]
         for case_id in case_ids:
@@ -504,11 +500,11 @@ def scheduled_legacy_accuracy_cases(selected: list[dict]) -> list[str]:
     ]
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
-        changed_files: list[str] | None = None
-        positionals: list[str] = []
+        changed_files = None
+        positionals = []
         idx = 1
         while idx < len(argv):
             token = argv[idx]
