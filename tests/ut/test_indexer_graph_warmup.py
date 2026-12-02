@@ -20,6 +20,8 @@ def harness(modules):
         quant_calls=0,
         fail=False,
         max_seq_len=1,
+        sync_devices=[],
+        spec_capture_events=[],
     )
 
     class Query:
@@ -78,7 +80,13 @@ def harness(modules):
 
     modules(
         "torch",
-        cuda=NS(is_current_stream_capturing=lambda: state.capturing),
+        cuda=NS(
+            is_current_stream_capturing=lambda: state.capturing,
+            synchronize=lambda device=None: (
+                state.sync_devices.append(device),
+                state.spec_capture_events.append(("sync", device)),
+            ),
+        ),
         nn=NS(Module=object),
         Tensor=object,
     )
@@ -245,6 +253,15 @@ def draft_capture(modules, harness):
     class DFlashCudaGraphManager(CudaGraphManager):
         pass
 
+    class DFlashSpeculator:
+        def __init__(self, *, use_dspark=True, device="cuda:0"):
+            self.device = device
+            self.vllm_config = NS(speculative_config=NS(use_dspark=lambda: use_dspark))
+
+        def capture(self):
+            state.spec_capture_events.append(("capture", self.device))
+            return "captured"
+
     modules("vllm.v1.worker.gpu.cudagraph_utils", CudaGraphManager=CudaGraphManager)
     modules(
         "vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils",
@@ -254,7 +271,12 @@ def draft_capture(modules, harness):
         "vllm.v1.worker.gpu.spec_decode.dflash.cudagraph",
         DFlashCudaGraphManager=DFlashCudaGraphManager,
     )
+    modules(
+        "vllm.v1.worker.gpu.spec_decode.dflash.speculator",
+        DFlashSpeculator=DFlashSpeculator,
+    )
     load_patch("vllm_sail/patch/enhancement/models/deepseek_v4_graph_warmup.py")
+    state.speculator_cls = DFlashSpeculator
     managers = {
         "target": CudaGraphManager,
         "mtp": SpeculatorCudaGraphManager,
@@ -327,3 +349,22 @@ def test_draft_warmup_scope_restores_on_error(draft_capture, harness):
     state.fail = False
     assert run() == (None, None, None)
     assert state.calls == 1
+
+
+@pytest.mark.parametrize(
+    ("ppu", "use_dspark", "should_sync"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_dspark_speculator_capture_synchronizes_device_before_warmup(
+    draft_capture, ppu, use_dspark, should_sync
+):
+    state, _ = draft_capture
+    state.ppu = ppu
+    speculator = state.speculator_cls(use_dspark=use_dspark, device="cuda:3")
+    assert speculator.capture() == "captured"
+    expected = (
+        [("sync", "cuda:3"), ("capture", "cuda:3")]
+        if should_sync
+        else [("capture", "cuda:3")]
+    )
+    assert state.spec_capture_events == expected

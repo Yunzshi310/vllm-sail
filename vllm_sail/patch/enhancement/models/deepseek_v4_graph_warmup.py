@@ -12,6 +12,8 @@ from vllm_sail.patch.utils import PATCH_MARKER, patch
 
 _MANAGER_MODULE = "vllm.v1.worker.gpu.cudagraph_utils"
 _CAPTURE = "CudaGraphManager.capture"
+_SPECULATOR_MODULE = "vllm.v1.worker.gpu.spec_decode.dflash.speculator"
+_SPECULATOR_CAPTURE = "DFlashSpeculator.capture"
 
 
 @patch(
@@ -65,3 +67,32 @@ def capture(self, create_forward_fn, *args, **kwargs):
         return warmup_forward
 
     return original(self, create_warmup_forward_fn, *args, **kwargs)
+
+
+@patch(
+    _SPECULATOR_MODULE,
+    _SPECULATOR_CAPTURE,
+    reason=(
+        "PPU DSpark warmup must wait for target and decoder-replay capture "
+        "work before launching draft MegaMoE on a new capture stream. "
+        "Otherwise outstanding EP work can stall the first draft warmup."
+    ),
+    remove_when=(
+        "The GPU runner joins all target and decoder-replay capture streams "
+        "before beginning DSpark capture."
+    ),
+)
+def capture_speculator(self):
+    if (
+        current_platform.is_ppu()
+        and self.vllm_config.speculative_config.use_dspark()
+    ):
+        import torch
+
+        # This is a startup boundary, not a per-token synchronization. Waiting
+        # inside torch.cuda.graph is too late: its eager warmup already ran.
+        torch.cuda.synchronize(self.device)
+    original = getattr(capture_speculator, PATCH_MARKER)[
+        f"{_SPECULATOR_MODULE}.{_SPECULATOR_CAPTURE}"
+    ]
+    return original(self)

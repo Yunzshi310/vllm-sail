@@ -413,6 +413,7 @@
   "vllm.v1.worker.gpu.model_runner.GPUModelRunner._dummy_run": "82cd9936a8321745d0661ae52a0a24e23a9d0808213779624f6f80be7c151d10",
   "vllm.v1.worker.gpu.model_runner.GPUModelRunner._register_layerwise_nvtx_hooks": "additive",
   "vllm.v1.worker.gpu.model_runner.GPUModelRunner.profile_run": "56884f5f9d0f36d51e83a8ab4459cfd20abcef728b57e9d351096254567a2a5b",
+  "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator.capture": "4b065e460772549a2acb850fcd33be6f64b0ba2dcb4945ec304baf411fcfd6f7",
   "vllm.v1.worker.gpu.spec_decode.rejection_sampler.rejection_sample": "9f59cdcde62ed472d092b8ec25b08df1abdcb2941986a6102c559680a58a2ca0",
   "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils.rejection_sample": "9f59cdcde62ed472d092b8ec25b08df1abdcb2941986a6102c559680a58a2ca0",
   "vllm.v1.worker.gpu_model_runner.GPUModelRunner._register_layerwise_nvtx_hooks": "ad2cc682e04be423262204c39e47ea48f7e51a2e6048e97dc9f243cf9aa07805",

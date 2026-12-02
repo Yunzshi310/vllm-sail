@@ -310,6 +310,7 @@ _EXPECTED_TARGETS = {
     "vllm.model_executor.models.deepseek_v2.Indexer.process_weights_after_loading",
     "vllm.models.deepseek_v4.nvidia.model._select_dsv4_attn_cls",
     "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture",
+    "vllm.v1.worker.gpu.spec_decode.dflash.speculator.DFlashSpeculator.capture",
     (
         "vllm.models.kimi_k3.nvidia.latent_moe_runner.LatentMoERunner."
         "_overlap_allreduce_tail"
