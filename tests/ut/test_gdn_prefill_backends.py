@@ -930,9 +930,7 @@ def _unresolved_globals(fn):
     }
     namespace = fn.__globals__
     return {
-        name
-        for name in names
-        if name not in namespace and not hasattr(builtins, name)
+        name for name in names if name not in namespace and not hasattr(builtins, name)
     }
 
 
@@ -951,9 +949,7 @@ def test_bound_forward_pla_resolves_every_global_from_the_upstream_module(
     body, _calls = _load_forward(
         torch_stub, monkeypatch, lambda r, _state: Tensor((8, 16, 128, 128), r)
     )
-    upstream = ModuleType(
-        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn"
-    )
+    upstream = ModuleType("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
     upstream.torch = torch_stub
 
     bound = bind_body(body, upstream)
@@ -1087,9 +1083,7 @@ def test_sized_warmup_honours_the_batched_token_cap(rec, torch_stub):
     assert layer.warmup_calls[-1]["cu_seqlens"].numel() == 501
 
 
-def test_sized_warmup_derives_a_longer_prompt_and_reserves_draft_slots(
-    rec, torch_stub
-):
+def test_sized_warmup_derives_a_longer_prompt_and_reserves_draft_slots(rec, torch_stub):
     prep_rows = []
     warmup = _load_warmup(rec, torch_stub, prep_rows)([False])
     # One speculative token: uniform_decode_query_len = 2, prompt_len = 3.
@@ -1137,9 +1131,7 @@ def test_the_sized_warmup_runs_only_once_and_then_subsequent_layers_use_t64(
     assert "seqs=1024, prompt_len=2, T=2048" in infos[0]
 
 
-def test_a_failed_pla_sized_warmup_propagates_and_leaves_the_gate_open(
-    rec, torch_stub
-):
+def test_a_failed_pla_sized_warmup_propagates_and_leaves_the_gate_open(rec, torch_stub):
     prep_rows = []
     gate = [False]
     warmup = _load_warmup(rec, torch_stub, prep_rows)(gate)

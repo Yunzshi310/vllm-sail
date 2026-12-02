@@ -361,17 +361,20 @@ def test_warmed_int8_cache_zeroes_the_count_and_skips_the_umbrella():
     assert count(model, 8192) == 0
 
     mode_changes = []
-    counts = {name: (lambda *a, **k: 0) for name in (
-        "_count_warmup_iterations",
-        "_count_warmup_iterations_int8",
-        "_count_warmup_iterations_bf16",
-        "_count_warmup_iterations_fp4",
-        "_count_warmup_iterations_fp4_masked",
-        "_count_warmup_iterations_w4a16",
-        "_count_warmup_iterations_w4a16_masked",
-        "_count_warmup_iterations_w4a8",
-        "_count_warmup_iterations_w4a8_masked",
-    )}
+    counts = {
+        name: (lambda *a, **k: 0)
+        for name in (
+            "_count_warmup_iterations",
+            "_count_warmup_iterations_int8",
+            "_count_warmup_iterations_bf16",
+            "_count_warmup_iterations_fp4",
+            "_count_warmup_iterations_fp4_masked",
+            "_count_warmup_iterations_w4a16",
+            "_count_warmup_iterations_w4a16_masked",
+            "_count_warmup_iterations_w4a8",
+            "_count_warmup_iterations_w4a8_masked",
+        )
+    }
     umbrella = function(
         "vllm_sail/model_executor/warmup/deep_gemm_warmup.py",
         "deep_gemm_warmup",

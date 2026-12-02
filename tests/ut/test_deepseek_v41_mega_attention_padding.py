@@ -110,9 +110,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     )
     modules("vllm.utils.math_utils", round_up=lambda x, y: -(-x // y) * y)
     modules("vllm.v1.worker.workspace", current_workspace_manager=lambda: None)
-    modules(
-        "vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: ppu)
-    )
+    modules("vllm.platforms", current_platform=SimpleNamespace(is_ppu=lambda: ppu))
     modules(
         "vllm.forward_context",
         get_forward_context=lambda: SimpleNamespace(attn_metadata=metadata),
@@ -127,9 +125,7 @@ def test_mega_attention_initializes_only_padding_after_upstream(
     module = load_patch("vllm_sail/models/deepseek_v41/flash_mla_mega_attn.py")
     attn = module.PPUDeepseekV4MegaAttnAttention()
     attn.swa_cache_layer = SimpleNamespace(prefix="layer.swa")
-    output = QuantizedOutput(
-        [float("nan")] * capacity, [float("nan")] * capacity
-    )
+    output = QuantizedOutput([float("nan")] * capacity, [float("nan")] * capacity)
     q, kv, positions = object(), object(), object()
     attn.forward_mqa(q, kv, positions, output)
 
