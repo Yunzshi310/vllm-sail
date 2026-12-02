@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import ast
 import hashlib
 import itertools
 import json
@@ -8,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import textwrap
 import types
 from pathlib import Path
 
@@ -211,6 +213,8 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
         "existing_build_run_id": "${{ needs.validate.outputs.existing_build_run_id }}",
         "resolve_native_donors": True,
         "wheel_source_sha": "${{ needs.validate.outputs.wheel_source_sha }}",
+        "run_all_tests": "${{ needs.validate.outputs.run_all_tests == 'true' }}",
+        "changed_files": "${{ needs.validate.outputs.changed_files }}",
     }
     validate = jobs["validate"]
     assert validate["permissions"] == {
@@ -229,6 +233,8 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "skip_ppu",
             "existing_build_run_id",
             "wheel_source_sha",
+            "run_all_tests",
+            "changed_files",
         )
     }
     report = jobs["report"]
@@ -401,6 +407,8 @@ def test_pr_pipeline_structure():
         "skip_device_tests",
         "runtime_version",
         "wheel_source_sha",
+        "run_all_tests",
+        "changed_files",
     }
     assert inputs["pr_head_sha"]["type"] == "string"
     assert inputs["pr_head_sha"]["required"] is True
@@ -439,6 +447,7 @@ def test_pr_pipeline_structure():
         "upstream_reuse": "${{ steps.reuse.outputs.supported }}",
         "recipe_sanity": "${{ steps.recipe.outputs.supported }}",
         "recipe_matrix": "${{ steps.recipe_matrix.outputs.recipe_matrix }}",
+        "recipe_allow_empty": "${{ steps.recipe_matrix.outputs.allow_empty }}",
         "ready_epoch": "${{ steps.ready.outputs.ready_epoch }}",
     }
     resolve = next(
@@ -475,6 +484,7 @@ def test_pr_pipeline_structure():
         "JOB_RESULTS": "${{ toJSON(needs) }}",
         "SKIP_PPU": "${{ inputs.skip_ppu }}",
         "SKIP_DEVICE_TESTS": "${{ inputs.skip_device_tests }}",
+        "RUN_ALL_TESTS": "${{ inputs.run_all_tests || '' }}",
         "EXISTING_BUILD_RUN_ID": "${{ inputs.existing_build_run_id || '' }}",
         "WHEEL_SOURCE_SHA": "${{ inputs.wheel_source_sha || '' }}",
     }
@@ -4146,7 +4156,7 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
         text=True,
     )
     assert res.returncode == 0, res.stderr
-    assert output.read_text() == valid
+    assert output.read_text() == valid + "allow_empty=false\n"
     argv = json.loads(args_file.read_text())
     assert argv[:5] == [
         "--recipes",
@@ -5685,3 +5695,451 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
     }
     assert str(blocked_wheels) in fail_masked
     assert str(blocked_wheels) in fail_res.stderr
+
+
+def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guards(
+    build_jobs, tmp_path
+):
+    step = next(
+        s
+        for s in build_jobs["runtime-image"]["steps"]
+        if s.get("id") == "recipe_matrix"
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    src_dir = tmp_path / "src"
+    (src_dir / "scripts/ci").mkdir(parents=True)
+    (src_dir / "scripts/ci/ppu_e2e_select.py").write_text(
+        "raise SystemExit('candidate selector must never be executed')\n",
+        encoding="utf-8",
+    )
+    trusted_dir = tmp_path / "trusted"
+    (trusted_dir / "scripts/ci").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "scripts/ci/ppu_e2e_select.py",
+        trusted_dir / "scripts/ci/ppu_e2e_select.py",
+    )
+    runner_tmp = tmp_path / "runner_tmp"
+    runner_tmp.mkdir()
+    args_file = tmp_path / "selector-args.json"
+    mounted_file = tmp_path / "mounted-changed-files.txt"
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "if len(sys.argv) >= 4 and sys.argv[1:3] == ['-I', '-B'] and sys.argv[3].endswith('ppu_e2e_select.py'):\n"
+        "    assert sys.argv[3].startswith(str(pathlib.Path(os.environ['TRUSTED_DIR']).resolve()))\n"
+        f"    open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[4:]))\n"
+        "    for i, a in enumerate(sys.argv[4:]):\n"
+        "        if a == '--changed-files-file' and i + 1 < len(sys.argv[4:]):\n"
+        f"            open({str(mounted_file)!r}, 'w').write(pathlib.Path(sys.argv[4:][i + 1]).read_text())\n"
+        '    sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3"}]}\\n\'))\n'
+        "elif sys.argv[1:4] == ['-I', '-c', 'import yaml']:\n"
+        "    pass\n"
+        "else:\n"
+        "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+
+    # Default PR path invokes trusted selector with --repo-root and --pr-default.
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "GITHUB_OUTPUT": str(tmp_path / "out-core"),
+            "RUN_ALL_TESTS": "false",
+            "CHANGED_FILES_JSON": "",
+        },
+        check=True,
+    )
+    assert json.loads(args_file.read_text()) == [
+        "--recipes",
+        "",
+        "fast_sanity",
+        "--repo-root",
+        str(src_dir.resolve()),
+        "--pr-default",
+    ]
+
+    # 1. RUN_ALL_TESTS=true passes --include-all without changed files.
+    out_all = tmp_path / "out-all"
+    res_all = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(out_all),
+            "RUN_ALL_TESTS": "true",
+            "CHANGED_FILES_JSON": '["vllm_sail/platform.py"]',
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_all.returncode == 0, res_all.stderr
+    argv_all = json.loads(args_file.read_text())
+    assert "--pr-default" not in argv_all
+    assert "--include-all" in argv_all
+    assert "--changed-files-file" not in argv_all
+    assert "allow_empty=false" in out_all.read_text()
+
+    # 1b. RUN_ALL_TESTS=true rejects an empty matrix from the candidate selector.
+    out_all_empty = tmp_path / "out-all-empty"
+    res_all_empty = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(out_all_empty),
+            "RUN_ALL_TESTS": "true",
+            "CHANGED_FILES_JSON": '["tests/ppu/recipes/moonshotai/Kimi-K3.1.yaml"]',
+            "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_all_empty.returncode != 0
+
+    # 2. CHANGED_FILES_JSON (asset-only) passes --changed-files-file and authorizes empty matrix.
+    out_changed = tmp_path / "out-changed"
+    res_changed = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(out_changed),
+            "RUN_ALL_TESTS": "false",
+            "CHANGED_FILES_JSON": '["tests/ppu/policy/models/glm-5.3-decode.yaml"]',
+            "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_changed.returncode == 0, res_changed.stderr
+    argv_changed = json.loads(args_file.read_text())
+    assert "--changed-files-file" in argv_changed
+    assert mounted_file.read_text() == "tests/ppu/policy/models/glm-5.3-decode.yaml\n"
+    assert "allow_empty=true" in out_changed.read_text()
+    assert list(runner_tmp.iterdir()) == []
+
+    # 2b. Non-asset PR rejects empty matrix even if candidate selector emits one.
+    out_code_empty = tmp_path / "out-code-empty"
+    res_code_empty = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(out_code_empty),
+            "RUN_ALL_TESTS": "false",
+            "CHANGED_FILES_JSON": '["vllm_sail/platform.py"]',
+            "MOCK_MATRIX": 'recipe_matrix={"include":[]}\n',
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_code_empty.returncode != 0
+
+    # 3. Legacy or hostile candidate selector in SOURCE_DIR is ignored; trusted selector receives trusted flags.
+    legacy_src = tmp_path / "legacy_src"
+    (legacy_src / "scripts/ci").mkdir(parents=True)
+    (legacy_src / "scripts/ci/ppu_e2e_select.py").write_text(
+        "raise SystemExit('candidate selector must never run')\n"
+    )
+    out_legacy = tmp_path / "out-legacy"
+    res_legacy = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(legacy_src),
+            "TRUSTED_DIR": str(trusted_dir),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(out_legacy),
+            "RUN_ALL_TESTS": "true",
+            "CHANGED_FILES_JSON": '["vllm_sail/platform.py"]',
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res_legacy.returncode == 0, res_legacy.stderr
+    argv_legacy = json.loads(args_file.read_text())
+    assert "--repo-root" in argv_legacy
+    assert "--include-all" in argv_legacy
+    assert "--pr-default" not in argv_legacy
+    assert "--changed-files-file" not in argv_legacy
+
+    # 4. Empty matrix skips recipe-sanity cleanly only when trusted allow_empty=true and RUN_ALL_TESTS!=true.
+    empty_ctx = {
+        "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+        "inputs.skip_device_tests": False,
+        "needs.runtime-image.result": "success",
+        "needs.runtime-image.outputs.recipe_sanity": "true",
+        "needs.runtime-image.outputs.recipe_matrix": '{"include":[]}',
+        "github.event_name": "workflow_dispatch",
+        "needs.build.result": "success",
+    }
+    assert bool(expression(build_jobs["recipe-sanity"]["if"], empty_ctx)) is False
+    fast_jobs = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]
+    assert (
+        bool(
+            expression(
+                fast_jobs["sanity"]["if"],
+                {
+                    "vars.PPU_RECIPE_PUBLIC_ENABLED": "true",
+                    "inputs.pr_mode": True,
+                    "inputs.recipe_matrix": '{"include":[]}',
+                    "needs.prepare.result": "skipped",
+                    "needs.prepare.outputs.matrix": "",
+                },
+            )
+        )
+        is False
+    )
+    assert (
+        "--include-all"
+        in next(s for s in fast_jobs["prepare"]["steps"] if s.get("id") == "select")[
+            "run"
+        ]
+    )
+
+    gate = build_jobs["gate"]["steps"][0]["run"].replace(
+        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+    )
+    gate_results = {
+        "runtime-image": {
+            "result": "success",
+            "outputs": {
+                "recipe_sanity": "true",
+                "recipe_matrix": '{"include":[]}',
+                "recipe_allow_empty": "true",
+            },
+        },
+        "build": {"result": "success"},
+        "pin-unit-tests": {"result": "success"},
+        "model-tests": {"result": "skipped"},
+        "recipe-sanity": {"result": "skipped"},
+        "upstream-reuse": {"result": "success"},
+    }
+    gate_env = {
+        **os.environ,
+        "JOB_RESULTS": json.dumps(gate_results),
+        "SKIP_PPU": "false",
+        "SKIP_DEVICE_TESTS": "false",
+        "RUN_ALL_TESTS": "false",
+        "EXISTING_BUILD_RUN_ID": "",
+        "WHEEL_SOURCE_SHA": "",
+    }
+    res_empty_gate = subprocess.run(
+        ["bash", "-e", "-c", gate],
+        env=gate_env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_empty_gate.returncode == 0, res_empty_gate.stderr
+    assert "no impacted fast_sanity models" in res_empty_gate.stdout
+
+    # Unauthorized empty matrix (recipe_allow_empty=false or RUN_ALL_TESTS=true) must fail gate.
+    res_unauth_gate = subprocess.run(
+        ["bash", "-e", "-c", gate],
+        env={**gate_env, "RUN_ALL_TESTS": "true"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_unauth_gate.returncode != 0
+
+    gate_results_no_allow = json.loads(json.dumps(gate_results))
+    gate_results_no_allow["runtime-image"]["outputs"]["recipe_allow_empty"] = "false"
+    res_no_allow_gate = subprocess.run(
+        ["bash", "-e", "-c", gate],
+        env={**gate_env, "JOB_RESULTS": json.dumps(gate_results_no_allow)},
+        capture_output=True,
+        text=True,
+    )
+    assert res_no_allow_gate.returncode != 0
+
+    gate_results["runtime-image"]["outputs"]["recipe_matrix"] = (
+        '{"include":[{"key":"glm-5.3"}]}'
+    )
+    res_nonempty_gate = subprocess.run(
+        ["bash", "-e", "-c", gate],
+        env={**gate_env, "JOB_RESULTS": json.dumps(gate_results)},
+        capture_output=True,
+        text=True,
+    )
+    assert res_nonempty_gate.returncode != 0
+
+
+def _assert_python36_host_compat(source: str, *, filename: str) -> None:
+    tree = ast.parse(source, filename=filename, feature_version=(3, 6))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            assert all(alias.name != "annotations" for alias in node.names), (
+                f"{filename}:{node.lineno}: from __future__ import annotations is unsupported on Python 3.6"
+            )
+        if isinstance(node, ast.AnnAssign) and node.annotation is not None:
+            for sub in ast.walk(node.annotation):
+                assert not isinstance(sub, ast.Subscript), (
+                    f"{filename}:{node.lineno}: PEP 585 variable annotation requires Python >= 3.9"
+                )
+                assert not (
+                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                ), (
+                    f"{filename}:{node.lineno}: PEP 604 union annotation requires Python >= 3.10"
+                )
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            posonly = getattr(node.args, "posonlyargs", [])
+            assert not posonly, (
+                f"{filename}:{node.lineno}: positional-only '/' requires Python >= 3.8"
+            )
+            annotations = [
+                arg.annotation
+                for arg in [
+                    *posonly,
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                if arg.annotation is not None
+            ]
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                annotations.append(node.args.vararg.annotation)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                annotations.append(node.args.kwarg.annotation)
+            if node.returns is not None:
+                annotations.append(node.returns)
+            for ann in annotations:
+                for sub in ast.walk(ann):
+                    assert not isinstance(sub, ast.Subscript), (
+                        f"{filename}:{node.lineno}: PEP 585 signature annotation requires Python >= 3.9"
+                    )
+                    assert not (
+                        isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                    ), (
+                        f"{filename}:{node.lineno}: PEP 604 union annotation requires Python >= 3.10"
+                    )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("isinstance", "issubclass")
+            and len(node.args) >= 2
+        ):
+            for sub in ast.walk(node.args[1]):
+                assert not (
+                    isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr)
+                ), (
+                    f"{filename}:{node.lineno}: PEP 604 union in {node.func.id}() requires Python >= 3.10"
+                )
+        if isinstance(node, ast.Attribute) and node.attr in (
+            "removeprefix",
+            "removesuffix",
+        ):
+            raise AssertionError(
+                f"{filename}:{node.lineno}: str.{node.attr} requires Python >= 3.9"
+            )
+
+
+def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
+    build_jobs, tmp_path
+):
+    selector_path = ROOT / "scripts/ci/ppu_e2e_select.py"
+    _assert_python36_host_compat(
+        selector_path.read_text(encoding="utf-8"), filename=str(selector_path)
+    )
+
+    recipe_matrix_step = next(
+        s
+        for s in build_jobs["runtime-image"]["steps"]
+        if s.get("id") == "recipe_matrix"
+    )
+    fast_publish_step = next(
+        s
+        for s in workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+        if s.get("id") == "publish"
+    )
+    heredoc_targets = [
+        (
+            "ppu-build-and-test.yaml::runtime-image::recipe_matrix",
+            recipe_matrix_step["run"],
+        ),
+        ("ppu-build-and-test.yaml::gate", build_jobs["gate"]["steps"][0]["run"]),
+        ("_ppu-recipe-fast-sanity.yaml::sanity::publish", fast_publish_step["run"]),
+    ]
+    extracted_snippets = {}
+    for label, script in heredoc_targets:
+        matches = list(re.finditer(r"<<'(PY|PYTHON)'\n(.*?)\n[ \t]*\1", script, re.S))
+        assert matches, f"Expected inline python heredoc in {label}"
+        for idx, match in enumerate(matches):
+            snippet = textwrap.dedent(match.group(2))
+            _assert_python36_host_compat(snippet, filename=f"{label}[{idx}]")
+            extracted_snippets.setdefault(label, snippet)
+
+    # Importing trusted ppu_e2e_select.py on the PPU host must work without PyYAML.
+    import_check = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            (
+                "import importlib.util, sys; "
+                "sys.modules['yaml'] = None; "
+                "spec = importlib.util.spec_from_file_location('_trusted_select', sys.argv[1]); "
+                "mod = importlib.util.module_from_spec(spec); "
+                "spec.loader.exec_module(mod); "
+                "assert mod.is_asset_only_changed_files(['tests/ppu/policy/models/glm-5.3-decode.yaml']) is True; "
+                "assert mod.is_asset_only_changed_files(['vllm_sail/platform.py']) is False"
+            ),
+            str(selector_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert import_check.returncode == 0, import_check.stderr
+
+    # Replay the exact embedded snippet from Resolve fast sanity matrix.
+    preflight_snippet = extracted_snippets[
+        "ppu-build-and-test.yaml::runtime-image::recipe_matrix"
+    ]
+    interpreters = [sys.executable]
+    py36 = shutil.which("python3.6")
+    if py36:
+        interpreters.append(py36)
+
+    cases = [
+        (
+            '["tests/ppu/policy/models/glm-5.3-decode.yaml"]',
+            "true\n",
+            "tests/ppu/policy/models/glm-5.3-decode.yaml\n",
+        ),
+        (
+            '["vllm_sail/platform.py"]',
+            "false\n",
+            "vllm_sail/platform.py\n",
+        ),
+    ]
+    for interp in interpreters:
+        for idx, (changed_json, expected_stdout, expected_file) in enumerate(cases):
+            changed_out = tmp_path / f"changed-{Path(interp).name}-{idx}.txt"
+            res = subprocess.run(
+                [interp, "-I", "-", str(changed_out), str(selector_path)],
+                input=preflight_snippet,
+                env={**os.environ, "CHANGED_FILES_JSON": changed_json},
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, res.stderr
+            assert res.stdout == expected_stdout
+            assert changed_out.read_text(encoding="utf-8") == expected_file

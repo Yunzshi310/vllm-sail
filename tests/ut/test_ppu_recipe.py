@@ -552,7 +552,13 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
             assert json.loads(effective[key]) == json.loads(value)
         else:
             assert effective[key] == value
-    fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")
+    fast_default = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", pr_default=True
+    )
+    assert slug not in {item["key"] for item in fast_default["include"]}
+    fast_matrix = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )
     assert slug in {item["key"] for item in fast_matrix["include"]}
 
 
@@ -932,8 +938,26 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
         assert other + "-only" not in expected
         assert [
             entry["key"]
-            for entry in ppu_e2e_select.build_recipe_matrix("", tier)["include"]
+            for entry in ppu_e2e_select.build_recipe_matrix("", tier, include_all=True)[
+                "include"
+            ]
         ] == expected
+        if tier == "fast_sanity":
+            expected_default = [
+                path.stem
+                for path in sorted(policy_dir.glob("*.yaml"))
+                if yaml.safe_load(path.read_text())
+                .get("tiers", {})
+                .get("fast_sanity", {})
+                .get("pr_default", True)
+                and "fast_sanity" in yaml.safe_load(path.read_text()).get("tiers", {})
+            ]
+            assert [
+                entry["key"]
+                for entry in ppu_e2e_select.build_recipe_matrix(
+                    "", tier, pr_default=True
+                )["include"]
+            ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
             ppu_e2e_select.build_recipe_matrix(f"{other}-only", tier)
 
@@ -3131,12 +3155,22 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 ) -> None:
     # Checked-in repo matrix: GLM-5.3 has prefill (TP4) + decode (TP8) in fast_sanity,
     # and only prefill (TP4) in model_sanity; catalog-only fp8_channel / w8a8_int8 are absent.
-    fast_checked = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+    fast_checked = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )["include"]
     fast_by_key = {item["key"]: item for item in fast_checked}
     assert fast_by_key["glm-5.3"]["ppu_count"] == 4
     assert fast_by_key["glm-5.3"]["preset"] == "prefill"
     assert fast_by_key["glm-5.3-decode"]["ppu_count"] == 8
     assert fast_by_key["glm-5.3-decode"]["preset"] == "decode"
+    fast_default_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
+    }
+    assert "glm-5.3" in fast_default_keys
+    assert "glm-5.3-decode" not in fast_default_keys
 
     nightly_checked = ppu_e2e_select.build_recipe_matrix("", "model_sanity")["include"]
     nightly_by_key = {item["key"]: item for item in nightly_checked}
@@ -3150,6 +3184,7 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     policy_dir = tmp_path / "tests/ppu/policy/models"
     base_fs = yaml.safe_load((policy_dir / "glm-5.3-decode.yaml").read_text())
     base_fs["tiers"].pop("model_sanity", None)
+    base_fs["tiers"]["fast_sanity"].pop("pr_default", None)
     base_fs.pop("accuracy_gate", None)
 
     ep_pol = copy.deepcopy(base_fs)
@@ -3166,14 +3201,28 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     e810_pol["tiers"]["fast_sanity"]["preset"] = "prefill"
     (policy_dir / "glm-5.3-810e.yaml").write_text(yaml.safe_dump(e810_pol))
 
-    selected_keys = {
+    default_selected_keys = {
         item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
     }
-    assert {"glm-5.3", "glm-5.3-decode"} <= selected_keys
-    assert "glm-5.3-decode-ep" not in selected_keys
-    assert "glm-5.3-pd-prefill" not in selected_keys
-    assert "glm-5.3-810e" not in selected_keys
+    assert "glm-5.3" in default_selected_keys
+    assert "glm-5.3-decode" not in default_selected_keys
+    assert not (
+        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"}
+        & default_selected_keys
+    )
+    all_selected_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", include_all=True
+        )["include"]
+    }
+    assert {"glm-5.3", "glm-5.3-decode"} <= all_selected_keys
+    assert not (
+        {"glm-5.3-decode-ep", "glm-5.3-pd-prefill", "glm-5.3-810e"} & all_selected_keys
+    )
 
     # Explicitly requesting non-single-node or wrong-hardware policy fails fast
     with pytest.raises(ValueError, match="not runnable on single-node CI"):
@@ -4612,7 +4661,18 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
         else:
             assert dpep_flags[key] == value
 
-    fast_matrix = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+    fast_default_keys = {
+        item["key"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
+    }
+    assert "qwen3.8-flash-next" in fast_default_keys
+    assert "qwen3.8-flash-next-dp8-ep" not in fast_default_keys
+
+    fast_matrix = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", include_all=True
+    )["include"]
     fast_keys = {item["key"] for item in fast_matrix}
     assert "qwen3.8-flash-next" in fast_keys
     assert "qwen3.8-flash-next-dp8-ep" in fast_keys
@@ -5500,3 +5560,24 @@ def test_runner_rejects_serve_launch_exceeding_job_device_budget(
     # Also verify ppu_e2e_recipe_sanity.sh forwards --max-devices when PPU_CI_DEVICE_COUNT is set
     sanity_sh = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text(encoding="utf-8")
     assert '--max-devices "${PPU_CI_DEVICE_COUNT}"' in sanity_sh
+
+
+@pytest.mark.parametrize("bad_value", ["yes", 1, None, []])
+def test_fast_sanity_pr_default_requires_strict_bool(bad_value: object) -> None:
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["fast_sanity"]["pr_default"] = bad_value
+    with pytest.raises(
+        ppu_recipe.ValidationError,
+        match=r"tiers\.fast_sanity\.pr_default must be boolean",
+    ):
+        ppu_recipe.validate_policy_structure(policy, context="bad_pr_default")
+
+
+def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
+    rendered = ppu_recipe.render_ci_matrix_markdown()
+    assert "(PR core)" in rendered
+    assert "(PR on-change)" in rendered
+    assert "PR default tiering in `fast_sanity`" in rendered
+    assert ppu_recipe.render_ci_matrix_markdown() == (
+        ROOT / "tests" / "ppu" / "README.md"
+    ).read_text(encoding="utf-8")
