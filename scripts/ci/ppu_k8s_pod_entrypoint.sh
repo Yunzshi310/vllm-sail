@@ -41,10 +41,115 @@ fi
     echo "PPU_CI_DEVICE_COUNT must be between 1 and 8" >&2
     exit 2
 }
+if [[ "${mode}" == "upstream-reuse" && "${PPU_CI_DEVICE_COUNT}" != "1" ]]; then
+    echo "upstream-reuse requires exactly one M890 device" >&2
+    exit 2
+fi
 [[ "${PPU_CI_REQUIRE_PR_ARTIFACT}" =~ ^(true|false)$ ]] || {
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
     exit 2
 }
+
+_classify_device_var() {
+    local var_name=$1 allow_wildcard=$2
+    _dev_state=""
+    _dev_canon=""
+    _dev_count=0
+    if [[ -z "${!var_name+x}" ]]; then
+        _dev_state="unset"
+        return 0
+    fi
+    local raw="${!var_name}"
+    raw="${raw#"${raw%%[![:space:]]*}"}"
+    raw="${raw%"${raw##*[![:space:]]}"}"
+    if [[ -z "${raw}" ]]; then
+        _dev_state="disabled"
+        return 0
+    fi
+    case "${raw}" in
+        [Aa][Ll][Ll])
+            if [[ "${allow_wildcard}" == "true" ]]; then
+                _dev_state="wildcard"
+                return 0
+            fi
+            echo "Wildcard 'all' is not supported in ${var_name}" >&2
+            exit 2
+            ;;
+        [Vv][Oo][Ii][Dd]|[Nn][Oo][Nn][Ee]|[Nn][Oo][Dd][Ee][Vv][Ff][Ii][Ll][Ee][Ss]|-1)
+            _dev_state="disabled"
+            return 0
+            ;;
+    esac
+    if [[ "${raw}" == *, || "${raw}" == ,* || "${raw}" == *,,* ]]; then
+        echo "Malformed empty device entry in ${var_name}" >&2
+        exit 2
+    fi
+    local IFS=','
+    local -a parts=()
+    read -r -a parts <<< "${raw}"
+    local tok="" canon="" count=0
+    for tok in "${parts[@]}"; do
+        tok="${tok#"${tok%%[![:space:]]*}"}"
+        tok="${tok%"${tok##*[![:space:]]}"}"
+        if [[ -z "${tok}" ]] || ! [[ "${tok}" =~ ^([0-9]+|(GPU|PPU|MIG)-[A-Za-z0-9-]+)$ ]]; then
+            echo "Invalid device token in ${var_name}" >&2
+            exit 2
+        fi
+        if [[ ",${canon}," == *",${tok},"* ]]; then
+            echo "Duplicate device token in ${var_name}" >&2
+            exit 2
+        fi
+        canon="${canon:+${canon},}${tok}"
+        count=$((count + 1))
+    done
+    _dev_state="list"
+    _dev_canon="${canon}"
+    _dev_count="${count}"
+}
+
+_classify_device_var NVIDIA_VISIBLE_DEVICES true
+nvidia_state="${_dev_state}"
+nvidia_canon="${_dev_canon}"
+nvidia_count="${_dev_count}"
+
+_classify_device_var CUDA_VISIBLE_DEVICES false
+cuda_state="${_dev_state}"
+cuda_canon="${_dev_canon}"
+cuda_count="${_dev_count}"
+
+resolved_devices=""
+resolved_count=0
+if [[ "${nvidia_state}" == "list" && "${cuda_state}" == "list" ]]; then
+    if [[ "${nvidia_canon}" != "${cuda_canon}" ]]; then
+        echo "Conflicting visible device assignments in NVIDIA_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${nvidia_canon}"
+    resolved_count="${nvidia_count}"
+elif [[ "${nvidia_state}" == "list" ]]; then
+    if [[ "${cuda_state}" == "disabled" ]]; then
+        echo "Conflicting visible device assignments: CUDA_VISIBLE_DEVICES disables devices assigned by NVIDIA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${nvidia_canon}"
+    resolved_count="${nvidia_count}"
+elif [[ "${cuda_state}" == "list" ]]; then
+    if [[ "${nvidia_state}" == "disabled" ]]; then
+        echo "Conflicting visible device assignments: NVIDIA_VISIBLE_DEVICES disables devices assigned by CUDA_VISIBLE_DEVICES" >&2
+        exit 2
+    fi
+    resolved_devices="${cuda_canon}"
+    resolved_count="${cuda_count}"
+else
+    echo "No visible PPU devices assigned in NVIDIA_VISIBLE_DEVICES or CUDA_VISIBLE_DEVICES" >&2
+    exit 2
+fi
+
+if [[ "${resolved_count}" -ne "${PPU_CI_DEVICE_COUNT}" ]]; then
+    printf 'Assigned visible device count (%s) does not match PPU_CI_DEVICE_COUNT (%s)\n' \
+        "${resolved_count}" "${PPU_CI_DEVICE_COUNT}" >&2
+    exit 2
+fi
 
 staged_root="$(realpath "${SOURCE_DIR}")"
 root_prefix="${SAIL_K8S_CONTAINER_ROOT:-}"
@@ -212,7 +317,8 @@ for commit in "${verified_vllm_commit}" "${expected_vllm_commit}" "${expected_sa
     }
 done
 
-# Preserve K8s PPU device plugin isolation (never overwrite CUDA_VISIBLE_DEVICES).
+# Propagate validated K8s PPU device allocation to CUDA_VISIBLE_DEVICES while disabling container-toolkit wildcard mounts.
+export CUDA_VISIBLE_DEVICES="${resolved_devices}"
 export NVIDIA_VISIBLE_DEVICES=void
 export PYTHONPYCACHEPREFIX=/tmp/pycache
 export HF_MODULES_CACHE=/tmp/hf-modules
@@ -234,10 +340,6 @@ case "${mode}" in
         bash "${source_dir}/scripts/ci/ppu_pin_ut.sh"
         ;;
     upstream-reuse)
-        [[ "${PPU_CI_DEVICE_COUNT}" == "1" ]] || {
-            echo "upstream-reuse requires exactly one M890 device" >&2
-            exit 2
-        }
         export HF_HOME="${HF_HOME:-/nas_aisw/datasets/hf_cache}"
         checkpoint_root="${PPU_CI_REUSE_CHECKPOINT_ROOT:-/nas_aisw/datasets/checkpoints/LLM}"
         [[ -d "${HF_HOME}/hub" ]] || {

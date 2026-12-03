@@ -5292,12 +5292,16 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
                 in host_checkout["with"]["sparse-checkout"]
             )
             retain_step = next(s for s in steps if s.get("id") == "retain")
+            assert collect_step.get("id") == "collect"
             assert (
                 retain_step["env"]["PPU_CI_TRUSTED_HOST_DIR"]
                 == "${{ steps.runtime.outputs.trusted_host }}"
             )
             assert "PPU_CI_SOURCE_DIR" not in retain_step["env"]
             publish_step = next(s for s in steps if s.get("id") == "publish")
+            assert (
+                publish_step["env"]["COLLECT_OUTCOME"] == "${{ steps.collect.outcome }}"
+            )
             assert (
                 publish_step["env"]["PPU_CI_TRUSTED_HOST_DIR"]
                 == "${{ steps.runtime.outputs.trusted_host }}"
@@ -5622,10 +5626,15 @@ def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(
     inner.chmod(0o755)
 
     nonce = "0123456789abcdef0123456789abcdef"
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("NVIDIA_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+    }
     res = subprocess.run(
         ["bash", str(entrypoint), "pin-ut"],
         env={
-            **os.environ,
+            **clean_env,
             "SOURCE_DIR": str(staged),
             "SAIL_K8S_CONTAINER_ROOT": str(container_root),
             "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
@@ -5635,6 +5644,7 @@ def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(
             "PPU_CI_SOURCE_SHA": "2" * 40,
             "PPU_CI_DEVICE_COUNT": "1",
             "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+            "NVIDIA_VISIBLE_DEVICES": "0",
         },
         capture_output=True,
         text=True,
@@ -5723,3 +5733,285 @@ def test_e2e_select_repo_root_rejects_symlinks_and_escapes(tmp_path):
         select.build_recipe_matrix(
             "", tier="fast_sanity", pr_default=True, repo_root=fake_repo
         )
+
+
+def test_recipe_fast_sanity_publish_fails_closed_when_artifact_collection_fails(
+    tmp_path,
+):
+    import base64
+    import io
+    import tarfile
+
+    steps = workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+    collect = next(s for s in steps if s.get("id") == "collect")
+    retain = next(s for s in steps if s.get("id") == "retain")
+    publish = next(s for s in steps if s.get("id") == "publish")
+    nonce = "1234567890abcdef1234567890abcdef"
+
+    def _encode_bundle() -> list[str]:
+        files = {
+            "results/summary.json": b'{"timings":{"eval_s":1.5}}\n',
+            "provenance.json": b"{}\n",
+        }
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(content)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(content))
+        raw = buf.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        b64 = base64.b64encode(raw).decode("ascii")
+        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
+        return [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={sha} bytes={len(raw)}",
+            *[
+                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+                for idx, chunk in enumerate(chunks)
+            ],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
+        ]
+
+    valid_bundle = _encode_bundle()
+    cases = [
+        ("clean", "success", valid_bundle, 0, "pass", "not_applicable"),
+        (
+            "no_bundle",
+            "success",
+            ["[worker-0] process exited"],
+            1,
+            "fail",
+            "artifact_collection_failed",
+        ),
+        (
+            "incomplete_bundle",
+            "success",
+            valid_bundle[:-1],
+            1,
+            "fail",
+            "artifact_collection_failed",
+        ),
+        (
+            "worker_failed_without_bundle",
+            "failure",
+            ["[worker-0] process failed"],
+            0,
+            "fail",
+            "unknown",
+        ),
+        (
+            "pod_failed_before_worker_output",
+            "failure",
+            ["Cluster pod failed before streaming logs"],
+            0,
+            "fail",
+            "runtime_setup_failed",
+        ),
+        (
+            "worker_failed_truncated_bundle",
+            "failure",
+            valid_bundle[:-1],
+            1,
+            "fail",
+            "artifact_collection_failed",
+        ),
+    ]
+
+    for (
+        case_name,
+        worker_outcome,
+        monitor_lines,
+        exp_collect_rc,
+        exp_status,
+        exp_reason,
+    ) in cases:
+        case_dir = tmp_path / case_name
+        logs = case_dir / "logs" / "job-1"
+        logs.mkdir(parents=True)
+        (logs / "monitor.log").write_text(
+            "\n".join(monitor_lines) + "\n", encoding="utf-8"
+        )
+        art_dir = case_dir / "art"
+        pub_dir = case_dir / "public"
+        pub_dir.mkdir(parents=True)
+        gout = case_dir / "github_output"
+        ssum = case_dir / "github_summary"
+
+        collect_res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", collect["run"]],
+            env={
+                **os.environ,
+                "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+                "ART_NONCE": nonce,
+                "LOG_DIR": str(logs.parent),
+                "JOB_NAME": "job-1",
+                "PPU_CI_ARTIFACT_DIR": str(art_dir),
+                "WORKER_OUTCOME": worker_outcome,
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert collect_res.returncode == exp_collect_rc, (case_name, collect_res.stderr)
+        collect_outcome = "success" if collect_res.returncode == 0 else "failure"
+
+        base_env = {
+            **os.environ,
+            "PPU_CI_PRIVATE_RESULTS_ROOT": "",
+            "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
+            "PPU_CI_SOURCE_SHA": "a" * 40,
+            "PPU_CI_ARTIFACT_DIR": str(art_dir),
+            "TIER": "fast_sanity",
+            "MODEL_KEY": "test-model",
+            "RECIPE_OUTCOME": worker_outcome,
+            "COLLECT_OUTCOME": collect_outcome,
+            "GITHUB_OUTPUT": str(gout),
+            "PRIVATE_DIR": str(art_dir),
+            "PUBLIC_DIR": str(pub_dir),
+            "GITHUB_STEP_SUMMARY": str(ssum),
+            "CLUSTER_QUEUE_S": "4",
+        }
+        retain_res = subprocess.run(
+            ["bash", "-e", "-c", retain["run"]],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert retain_res.returncode == 0
+        retention_val = gout.read_text(encoding="utf-8").strip().split("=", 1)[1]
+        assert retention_val == "not_configured"
+
+        publish_res = subprocess.run(
+            ["bash", "-e", "-c", publish["run"]],
+            env={
+                **base_env,
+                "RETENTION_OUTCOME": "success",
+                "RETENTION": retention_val,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        summary_json = json.loads(
+            (pub_dir / "summary.json").read_text(encoding="utf-8")
+        )
+        assert summary_json["status"] == exp_status, case_name
+        assert summary_json["retention"] == "not_configured", case_name
+        assert summary_json["failure_reason"] == exp_reason, case_name
+        summary_md = ssum.read_text(encoding="utf-8")
+        assert f"Recipe sanity: {exp_status}\n" in summary_md
+        assert f"failure_reason: {exp_reason}\n" in summary_md
+        assert f"Recipe sanity: {exp_status}" in publish_res.stdout
+
+
+def test_recipe_fast_sanity_collector_distinguishes_image_digest_and_config_id(
+    tmp_path,
+):
+    import base64
+    import io
+    import tarfile
+
+    collect = next(
+        s
+        for s in workflow("_ppu-recipe-fast-sanity.yaml")["jobs"]["sanity"]["steps"]
+        if s.get("id") == "collect"
+    )
+    nonce = "abcdef0123456789abcdef0123456789"
+    manifest_sha = "sha256:" + ("1" * 64)
+    config_sha = "sha256:" + ("2" * 64)
+
+    def _run_with_image_id(case_name: str, image_id_raw: str) -> Path:
+        case_dir = tmp_path / case_name
+        logs = case_dir / "logs" / "job-1"
+        logs.mkdir(parents=True)
+        files = {
+            "results/summary.json": b"{}\n",
+            "provenance.json": b"{}\n",
+            "runtime-fingerprint.json": b'{"runtime_image_id":null,"runtime_image_digest":null}\n',
+        }
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(content)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(content))
+        raw = buf.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        b64 = base64.b64encode(raw).decode("ascii")
+        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
+        lines = [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={sha} bytes={len(raw)}",
+            *[
+                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+                for idx, chunk in enumerate(chunks)
+            ],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
+        ]
+        (logs / "monitor.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (logs / "pod-status.json").write_text(
+            json.dumps(
+                {
+                    "status": {
+                        "containerStatuses": [
+                            {"name": "worker", "imageID": image_id_raw}
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        art_dir = case_dir / "art"
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", collect["run"]],
+            env={
+                **os.environ,
+                "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+                "ART_NONCE": nonce,
+                "LOG_DIR": str(logs.parent),
+                "JOB_NAME": "job-1",
+                "PPU_CI_ARTIFACT_DIR": str(art_dir),
+                "WORKER_OUTCOME": "success",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, res.stderr
+        return art_dir
+
+    art_pullable = _run_with_image_id(
+        "pullable", f"example.invalid/model@{manifest_sha}"
+    )
+    assert (art_pullable / "runtime-image-digest.txt").read_text(
+        encoding="utf-8"
+    ).strip() == f"@{manifest_sha}"
+    assert not (art_pullable / "runtime-image-id.txt").exists()
+    fp_pullable = json.loads(
+        (art_pullable / "runtime-fingerprint.json").read_text(encoding="utf-8")
+    )
+    prov_pullable = json.loads(
+        (art_pullable / "provenance.json").read_text(encoding="utf-8")
+    )
+    assert fp_pullable["runtime_image_digest"] == f"@{manifest_sha}"
+    assert fp_pullable["runtime_image_id"] is None
+    assert prov_pullable["runtime_image_digest"] == f"@{manifest_sha}"
+    assert "runtime_image_id" not in prov_pullable
+
+    for label, image_id_input in (
+        ("id_only", config_sha),
+        ("docker_id", f"docker://{config_sha}"),
+    ):
+        art_id = _run_with_image_id(label, image_id_input)
+        assert (art_id / "runtime-image-id.txt").read_text(
+            encoding="utf-8"
+        ).strip() == config_sha
+        assert not (art_id / "runtime-image-digest.txt").exists()
+        fp_id = json.loads(
+            (art_id / "runtime-fingerprint.json").read_text(encoding="utf-8")
+        )
+        prov_id = json.loads((art_id / "provenance.json").read_text(encoding="utf-8"))
+        assert fp_id["runtime_image_id"] == config_sha
+        assert fp_id["runtime_image_digest"] is None
+        assert prov_id["runtime_image_id"] == config_sha
+        assert "runtime_image_digest" not in prov_id

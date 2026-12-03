@@ -362,6 +362,7 @@ jobs:
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" recipe-sanity
 
       - name: Collect and validate K8s pod artifacts
+        id: collect
         if: always() && steps.runtime.outcome == 'success'
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
@@ -674,23 +675,41 @@ jobs:
                           ),
                           "",
                       )
-                      m_dig = re.search(r"@(sha256:[0-9a-f]{64})", image_id_raw)
+                      image_id_clean = image_id_raw.strip()
+                      m_dig = re.search(r"@(sha256:[0-9a-f]{64})$", image_id_clean)
+                      m_id = (
+                          None
+                          if m_dig
+                          else re.fullmatch(
+                              r"(?:docker://|containerd://)?(sha256:[0-9a-f]{64})",
+                              image_id_clean,
+                          )
+                      )
                       if m_dig:
                           dig_val = f"@{m_dig.group(1)}"
-                          id_val = m_dig.group(1)
                           if "runtime-image-digest.txt" not in extracted:
                               _safe_write_bytes(stage_path / "runtime-image-digest.txt", (dig_val + "\n").encode("utf-8"))
-                          if "runtime-image-id.txt" not in extracted:
-                              _safe_write_bytes(stage_path / "runtime-image-id.txt", (id_val + "\n").encode("utf-8"))
-                          for jname, field in (("runtime-fingerprint.json", "runtime_image_digest"), ("provenance.json", "runtime_image_digest")):
+                          for jname in ("runtime-fingerprint.json", "provenance.json"):
                               jpath = stage_path / jname
                               if jpath.is_file():
                                   try:
                                       jobj = json.loads(jpath.read_text(encoding="utf-8"))
-                                      if isinstance(jobj, dict) and not jobj.get(field):
-                                          jobj[field] = dig_val
-                                          if jname == "runtime-fingerprint.json" and not jobj.get("runtime_image_id"):
-                                              jobj["runtime_image_id"] = id_val
+                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_digest"):
+                                          jobj["runtime_image_digest"] = dig_val
+                                          jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                                  except Exception:
+                                      pass
+                      elif m_id:
+                          id_val = m_id.group(1)
+                          if "runtime-image-id.txt" not in extracted:
+                              _safe_write_bytes(stage_path / "runtime-image-id.txt", (id_val + "\n").encode("utf-8"))
+                          for jname in ("runtime-fingerprint.json", "provenance.json"):
+                              jpath = stage_path / jname
+                              if jpath.is_file():
+                                  try:
+                                      jobj = json.loads(jpath.read_text(encoding="utf-8"))
+                                      if isinstance(jobj, dict) and not jobj.get("runtime_image_id"):
+                                          jobj["runtime_image_id"] = id_val
                                           jpath.write_text(json.dumps(jobj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
                                   except Exception:
                                       pass
@@ -720,6 +739,7 @@ jobs:
         if: always() && steps.runtime.outcome == 'success'
         env:
           RECIPE_OUTCOME: ${{ steps.recipe.outcome }}
+          COLLECT_OUTCOME: ${{ steps.collect.outcome }}
           RETENTION_OUTCOME: ${{ steps.retain.outcome }}
           RETENTION: ${{ steps.retain.outputs.retention }}
           PPU_CI_TRUSTED_HOST_DIR: ${{ steps.runtime.outputs.trusted_host }}
@@ -728,8 +748,15 @@ jobs:
           TIER: fast_sanity
           CLUSTER_QUEUE_S: ${{ steps.recipe.outputs.queue_duration_seconds }}
         run: |
+          collect_outcome="${COLLECT_OUTCOME:-success}"
           case "$RECIPE_OUTCOME" in
-            success) if [[ "$RETENTION_OUTCOME" == success ]]; then status=pass; else status=fail; fi ;;
+            success)
+              if [[ "$collect_outcome" == success && "$RETENTION_OUTCOME" == success ]]; then
+                status=pass
+              else
+                status=fail
+              fi
+              ;;
             failure) status=fail ;;
             cancelled) status=cancelled ;;
             *) status=not_run ;;
@@ -739,8 +766,10 @@ jobs:
             *) retention=failed ;;
           esac
           reason=not_applicable
-          if [[ "$RECIPE_OUTCOME" == failure ]]; then
+          if [[ "$RECIPE_OUTCOME" == failure && "$collect_outcome" == success ]]; then
             reason=$(python3 -I "${PPU_CI_TRUSTED_HOST_DIR}/scripts/ci/ppu_recipe_diagnostics.py")
+          elif [[ "$status" == fail && "$collect_outcome" != success ]]; then
+            reason=artifact_collection_failed
           fi
           printf 'Recipe sanity: %s\nretention: %s\nfailure_reason: %s\n' "$status" "$retention" "$reason" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I - "$status" "$retention" "$reason" <<'PYTHON'
