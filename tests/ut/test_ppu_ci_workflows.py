@@ -2990,20 +2990,36 @@ def test_recipe_retention_and_publication(
         collect = next(
             step
             for step in steps
-            if step.get("name") == "Collect K8s pod artifacts and clean NAS exchange"
+            if step.get("name") == "Collect and validate K8s pod artifacts"
         )
         assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
+        import base64
+        import io
         import tarfile
 
-        exchange_dir = tmp_path / "exchange"
-        exchange_dir.mkdir()
-        stage_dir = tmp_path / "stage_pack"
-        (stage_dir / "results").mkdir(parents=True)
-        (stage_dir / "results" / "summary.json").write_text(
-            json.dumps(private_summary) + "\n", encoding="utf-8"
-        )
-        with tarfile.open(exchange_dir / "artifacts.tar.gz", "w:gz") as tf:
-            tf.add(stage_dir / "results", arcname="results")
+        buf = io.BytesIO()
+        files_to_pack = {
+            "results/summary.json": (json.dumps(private_summary) + "\n").encode(
+                "utf-8"
+            ),
+            "provenance.json": b"private provenance",
+        }
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel_name, payload in files_to_pack.items():
+                ti = tarfile.TarInfo(name=rel_name)
+                ti.size = len(payload)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(payload))
+        raw_tar = buf.getvalue()
+        nonce = "0123456789abcdef0123456789abcdef"
+        digest = hashlib.sha256(raw_tar).hexdigest()
+        b64 = base64.b64encode(raw_tar).decode("ascii")
+        bundle_lines = [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
+            *[f"[worker-0] {b64[i : i + 76]}" for i in range(0, len(b64), 76)],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}",
+        ]
+
         k8s_log_dir = tmp_path / "k8s_logs"
         (k8s_log_dir / "_setup").mkdir(parents=True)
         (k8s_log_dir / "job-1").mkdir(parents=True)
@@ -3014,13 +3030,16 @@ def test_recipe_retention_and_publication(
             "synthetic-private-stderr\n", encoding="utf-8"
         )
         (k8s_log_dir / "job-1" / "monitor.log").write_text(
-            f"{retention_root}\n", encoding="utf-8"
+            f"[worker-0] {retention_root}\n" + "\n".join(bundle_lines) + "\n",
+            encoding="utf-8",
         )
         collect_result = subprocess.run(
             ["bash", "-e", "-c", collect["run"]],
             env={
                 **os.environ,
-                "ART_EXCHANGE_DIR": str(exchange_dir),
+                "ARTIFACT_MODE": "recipe-sanity",
+                "ART_NONCE": nonce,
+                "WORKER_OUTCOME": "failure" if exit_code else "success",
                 "PPU_CI_ARTIFACT_DIR": str(private_dir),
                 "LOG_DIR": str(k8s_log_dir),
                 "JOB_NAME": "job-1",
@@ -3056,6 +3075,7 @@ def test_recipe_retention_and_publication(
         "synthetic-private-stderr",
     ]
     results_dir = private_dir / "results"
+    (private_dir / "provenance.json").unlink(missing_ok=True)
     if retention_case == "unsafe_source":
         (private_dir / "provenance.json").symlink_to(results_dir / "summary.json")
     elif retention_case != "copy_error":
@@ -3090,6 +3110,7 @@ def test_recipe_retention_and_publication(
         env={
             **retention_env,
             "PPU_CI_SOURCE_DIR": str(ROOT),
+            "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
             "PPU_CI_SOURCE_SHA": "a" * 40,
             "PPU_CI_ARTIFACT_DIR": str(private_dir),
             "TIER": tier,
@@ -3164,6 +3185,7 @@ def test_recipe_retention_and_publication(
             "MODEL_KEY": "glm-5.3",
             "TIER": tier,
             "PPU_CI_SOURCE_DIR": str(ROOT),
+            "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
             "PRIVATE_DIR": str(private_dir),
             "PUBLIC_DIR": str(public_dir),
             "GITHUB_STEP_SUMMARY": str(job_summary),
@@ -3289,6 +3311,7 @@ def test_failed_recipe_retains_logs_without_summary(
     env = {
         **os.environ,
         "PPU_CI_SOURCE_DIR": str(ROOT),
+        "PPU_CI_TRUSTED_HOST_DIR": str(ROOT),
         "PPU_CI_SOURCE_SHA": "a" * 40,
         "PPU_CI_ARTIFACT_DIR": str(private_dir),
         "PPU_CI_PRIVATE_RESULTS_ROOT": str(retention_root),
@@ -4183,15 +4206,28 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     bin_dir.mkdir()
     src_dir = tmp_path / "src"
     (src_dir / "scripts/ci").mkdir(parents=True)
-    args_file = tmp_path / "selector-args.json"
     (src_dir / "scripts/ci/ppu_e2e_select.py").write_text(
+        "raise SystemExit('candidate selector must not be executed')\n",
+        encoding="utf-8",
+    )
+    trusted_dir = tmp_path / "trusted"
+    (trusted_dir / "scripts/ci").mkdir(parents=True)
+    args_file = tmp_path / "selector-args.json"
+    (trusted_dir / "scripts/ci/ppu_e2e_select.py").write_text(
         "import json, os, sys\n"
         f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
         "sys.stdout.write(os.environ['FAKE_SELECTOR_OUT'])\n",
         encoding="utf-8",
     )
     py_shim = bin_dir / "python3"
-    py_shim.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    py_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "if sys.argv[1:4] == ['-I', '-c', 'import yaml']:\n"
+        "    raise SystemExit(0)\n"
+        "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
     py_shim.chmod(0o755)
 
     output = tmp_path / "github-output"
@@ -4202,6 +4238,7 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
             "GITHUB_OUTPUT": str(output),
             "FAKE_SELECTOR_OUT": valid,
         },
@@ -4211,7 +4248,13 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     assert res.returncode == 0, res.stderr
     assert output.read_text() == valid + "allow_empty=false\n"
     argv = json.loads(args_file.read_text())
-    assert argv[:3] == ["--recipes", "", "fast_sanity"]
+    assert argv[:5] == [
+        "--recipes",
+        "",
+        "fast_sanity",
+        "--repo-root",
+        str(src_dir.resolve()),
+    ]
 
     for bad in (
         'recipe_matrix={"include":[]}\ninjected=true\n',
@@ -4225,6 +4268,7 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "SOURCE_DIR": str(src_dir),
+                "TRUSTED_DIR": str(trusted_dir),
                 "GITHUB_OUTPUT": str(bad_out),
                 "FAKE_SELECTOR_OUT": bad,
             },
@@ -4288,7 +4332,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
                 "RUNNER_TEMP": str(runner_tmp),
                 "READY_EPOCH": ready_epoch,
                 "GITHUB_OUTPUT": str(out_file),
-                "PPU_CI_NAS_DEVOPS_ROOT": str(tmp_path / f"nas-{pr_mode}-{build_run}"),
             },
             capture_output=True,
             text=True,
@@ -4297,7 +4340,8 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
         if ok:
             kv = dict(line.split("=", 1) for line in out_file.read_text().splitlines())
             assert kv["log_dir"]
-            assert kv["art_exchange"]
+            assert re.fullmatch(r"[0-9a-f]{32}", kv["art_nonce"])
+            assert kv["trusted_host_rel"]
             if not ready_epoch.isdigit():
                 assert kv["queue_s"] == "0"
             else:
@@ -4507,7 +4551,7 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
         ),
         ("_ppu-recipe-fast-sanity.yaml", "sanity"): (
             "runtime",
-            ("source_rel", "trusted_rel"),
+            ("source_rel", "trusted_rel", "trusted_host_rel"),
         ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
@@ -4667,9 +4711,9 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     bin_dir.mkdir()
     src_dir = tmp_path / "src"
     (src_dir / "scripts/ci").mkdir(parents=True)
-    shutil.copy2(
-        ROOT / "scripts/ci/ppu_e2e_select.py",
-        src_dir / "scripts/ci/ppu_e2e_select.py",
+    (src_dir / "scripts/ci/ppu_e2e_select.py").write_text(
+        "raise SystemExit('candidate selector must never be executed')\n",
+        encoding="utf-8",
     )
     trusted_dir = tmp_path / "trusted"
     (trusted_dir / "scripts/ci").mkdir(parents=True)
@@ -4684,14 +4728,15 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     py_shim = bin_dir / "python3"
     py_shim.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, pathlib, runpy, sys\n"
-        "if len(sys.argv) >= 4 and sys.argv[1:3] == ['-s', '-B'] and sys.argv[3].endswith('ppu_e2e_select.py'):\n"
+        "import json, os, pathlib, sys\n"
+        "if len(sys.argv) >= 4 and sys.argv[1:3] == ['-I', '-B'] and sys.argv[3].endswith('ppu_e2e_select.py'):\n"
+        "    assert sys.argv[3].startswith(str(pathlib.Path(os.environ['TRUSTED_DIR']).resolve()))\n"
         f"    open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[4:]))\n"
         "    for i, a in enumerate(sys.argv[4:]):\n"
         "        if a == '--changed-files-file' and i + 1 < len(sys.argv[4:]):\n"
         f"            open({str(mounted_file)!r}, 'w').write(pathlib.Path(sys.argv[4:][i + 1]).read_text())\n"
         '    sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3"}]}\\n\'))\n'
-        "elif sys.argv[1:4] == ['-s', '-c', 'import yaml']:\n"
+        "elif sys.argv[1:4] == ['-I', '-c', 'import yaml']:\n"
         "    pass\n"
         "else:\n"
         "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
@@ -4699,13 +4744,14 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     py_shim.chmod(0o755)
 
-    # A new workflow without path inputs opts into PR core selection explicitly.
+    # Default PR path invokes trusted selector with --repo-root and --pr-default.
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", step["run"]],
         env={
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
+            "TRUSTED_DIR": str(trusted_dir),
             "GITHUB_OUTPUT": str(tmp_path / "out-core"),
             "RUN_ALL_TESTS": "false",
             "CHANGED_FILES_JSON": "",
@@ -4716,6 +4762,8 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
         "--recipes",
         "",
         "fast_sanity",
+        "--repo-root",
+        str(src_dir.resolve()),
         "--pr-default",
     ]
 
@@ -4808,11 +4856,11 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     assert res_code_empty.returncode != 0
 
-    # 3. Legacy candidate selector (no --include-all/--changed-files-file) omits new flags.
+    # 3. Legacy or hostile candidate selector in SOURCE_DIR is ignored; trusted selector receives trusted flags.
     legacy_src = tmp_path / "legacy_src"
     (legacy_src / "scripts/ci").mkdir(parents=True)
     (legacy_src / "scripts/ci/ppu_e2e_select.py").write_text(
-        "if argv and argv[0] == '--recipes':\n    pass\n"
+        "raise SystemExit('candidate selector must never run')\n"
     )
     out_legacy = tmp_path / "out-legacy"
     res_legacy = subprocess.run(
@@ -4832,8 +4880,9 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     assert res_legacy.returncode == 0, res_legacy.stderr
     argv_legacy = json.loads(args_file.read_text())
+    assert "--repo-root" in argv_legacy
+    assert "--include-all" in argv_legacy
     assert "--pr-default" not in argv_legacy
-    assert "--include-all" not in argv_legacy
     assert "--changed-files-file" not in argv_legacy
 
     # 4. Empty matrix skips recipe-sanity cleanly only when trusted allow_empty=true and RUN_ALL_TESTS!=true.
@@ -5102,17 +5151,34 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
     ppu_ci = workflow("ppu-build-and-test.yaml")
     assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-latest"
     assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-latest"
-    assert "8-ppu-m890p" not in (WORKFLOWS / "ppu-build-and-test.yaml").read_text(
-        encoding="utf-8"
+    ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
+    assert "8-ppu-m890p" not in ppu_ci_text
+
+    # P1 #1: formal preflight executes trusted selector with --repo-root, never candidate selector.
+    recipe_matrix_step = next(
+        s
+        for s in ppu_ci["jobs"]["runtime-image"]["steps"]
+        if s.get("id") == "recipe_matrix"
     )
+    assert (
+        'trusted_select="$(realpath "${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py")"'
+        in recipe_matrix_step["run"]
+    )
+    assert '--repo-root "${source_dir}"' in recipe_matrix_step["run"]
+    assert '"${selector_path}"' not in recipe_matrix_step["run"]
 
     pr_device_jobs = {
-        "_ppu-pin-ut.yaml": ("pin-unit-tests", "pin-ut"),
-        "_ppu-upstream-reuse.yaml": ("upstream-reuse", "upstream-reuse"),
-        "_ppu-recipe-fast-sanity.yaml": ("sanity", "recipe-sanity"),
-        "_ppu-model-tests.yaml": ("e2e", "model-test"),
+        "_ppu-pin-ut.yaml": ("pin-unit-tests", "pin-ut", "cluster"),
+        "_ppu-upstream-reuse.yaml": ("upstream-reuse", "upstream-reuse", "cluster"),
+        "_ppu-recipe-fast-sanity.yaml": ("sanity", "recipe-sanity", "recipe"),
+        "_ppu-model-tests.yaml": ("e2e", "model-test", "cluster"),
     }
-    for filename, (job_id, mode) in pr_device_jobs.items():
+    for filename, (job_id, mode, cluster_step_id) in pr_device_jobs.items():
+        wf_text = (WORKFLOWS / filename).read_text(encoding="utf-8")
+        assert "0777" not in wf_text
+        assert "art_exchange" not in wf_text
+        assert "/wl_nas/devops/vllm-sail-ci-" not in wf_text
+
         job = workflow(filename)["jobs"][job_id]
         assert job["runs-on"] == "sail-cluster", f"{filename}:{job_id}"
         assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
@@ -5122,7 +5188,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         prep_script = runtime_prep["run"]
         assert "::add-mask::" in prep_script
         assert "log_dir=" in prep_script
-        assert "art_exchange=" in prep_script
+        assert "art_nonce=" in prep_script
         assert "mktemp -d" in prep_script
         assert "GIT_CONFIG_GLOBAL" not in prep_script
         assert "GIT_CONFIG_NOSYSTEM" not in prep_script
@@ -5150,6 +5216,11 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         cluster_step = next(
             s for s in steps if s.get("uses") == "t-head/ci-infra/cluster-run@main"
         )
+        assert cluster_step["id"] == cluster_step_id
+        assert (
+            cluster_step["env"]["SAIL_K8S_ART_NONCE"]
+            == "${{ steps.runtime.outputs.art_nonce }}"
+        )
         with_cfg = cluster_step["with"]
         assert with_cfg["namespace"] == "ppu-sched"
         assert with_cfg["nnodes"] == 0
@@ -5166,15 +5237,48 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         collect_step = next(
             s
             for s in steps
-            if s.get("name") == "Collect K8s pod artifacts and clean NAS exchange"
+            if s.get("name") == "Collect and validate K8s pod artifacts"
         )
         assert (
             collect_step.get("if") == "always() && steps.runtime.outcome == 'success'"
         )
+        assert "continue-on-error" not in collect_step
+        assert (
+            collect_step["env"]["ART_NONCE"] == "${{ steps.runtime.outputs.art_nonce }}"
+        )
+        assert collect_step["env"]["ARTIFACT_MODE"] == mode
         collect_script = collect_step["run"]
-        assert "artifacts.tar.gz" in collect_script
-        assert "/wl_nas/devops/vllm-sail-ci-*" in collect_script
-        assert 'rm -rf -- "${ART_EXCHANGE_DIR}"' in collect_script
+        assert "SAIL_K8S_ARTIFACT_BUNDLE_BEGIN" in collect_script
+        assert "O_NOFOLLOW" in collect_script
+
+        if filename == "_ppu-recipe-fast-sanity.yaml":
+            host_checkout = next(
+                s for s in steps if s.get("name") == "Check out trusted host CI scripts"
+            )
+            assert (
+                host_checkout["with"]["ref"]
+                == "${{ github.event_name == 'pull_request' && github.event.repository.default_branch || github.sha }}"
+            )
+            assert (
+                "scripts/ci/ppu_recipe_retention.py"
+                in host_checkout["with"]["sparse-checkout"]
+            )
+            assert (
+                "scripts/ci/ppu_recipe_diagnostics.py"
+                in host_checkout["with"]["sparse-checkout"]
+            )
+            retain_step = next(s for s in steps if s.get("id") == "retain")
+            assert (
+                retain_step["env"]["PPU_CI_TRUSTED_HOST_DIR"]
+                == "${{ steps.runtime.outputs.trusted_host }}"
+            )
+            assert "PPU_CI_SOURCE_DIR" not in retain_step["env"]
+            publish_step = next(s for s in steps if s.get("id") == "publish")
+            assert (
+                publish_step["env"]["PPU_CI_TRUSTED_HOST_DIR"]
+                == "${{ steps.runtime.outputs.trusted_host }}"
+            )
+            assert "PPU_CI_SOURCE_DIR" not in publish_step["env"]
 
     non_pr_device_jobs = [
         ("_ppu-accuracy-tests.yaml", "accuracy"),
@@ -5184,3 +5288,192 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
     ]
     for filename, job_id in non_pr_device_jobs:
         assert workflow(filename)["jobs"][job_id]["runs-on"] == "8-ppu-m890p"
+
+
+@pytest.mark.parametrize(
+    "wf_file,job_id,cluster_id,valid_files,missing_req_files",
+    [
+        (
+            "_ppu-upstream-reuse.yaml",
+            "upstream-reuse",
+            "cluster",
+            {
+                "reuse/runtime-identity.json": b"{}\n",
+                "reuse/pytest.log": b"1 passed\n",
+                "reuse/environment.log": b"ok\n",
+            },
+            {
+                "reuse/runtime-identity.json": b"{}\n",
+            },
+        ),
+        (
+            "_ppu-pin-ut.yaml",
+            "pin-unit-tests",
+            "cluster",
+            {
+                "pin-ut.xml": b"<testsuite/>\n",
+                "pin-ut.log": b"1 passed\n",
+                "environment.log": b"ok\n",
+            },
+            {
+                "pin-ut.log": b"1 passed\n",
+            },
+        ),
+        (
+            "_ppu-model-tests.yaml",
+            "e2e",
+            "cluster",
+            {
+                "serve.log": b"E2E SMOKE PASS\n",
+            },
+            {},
+        ),
+    ],
+)
+def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outputs(
+    tmp_path, wf_file, job_id, cluster_id, valid_files, missing_req_files
+):
+    import base64
+    import io
+    import tarfile
+
+    job = workflow(wf_file)["jobs"][job_id]
+    collect = next(
+        s
+        for s in job["steps"]
+        if s.get("name") == "Collect and validate K8s pod artifacts"
+    )
+    nonce = "fedcba9876543210fedcba9876543210"
+
+    def _encode_tar(
+        files: dict[str, bytes], *, symlink_member: str | None = None
+    ) -> tuple[bytes, list[str]]:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content in files.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(content)
+                ti.mode = 0o600
+                tf.addfile(ti, io.BytesIO(content))
+            if symlink_member is not None:
+                ti = tarfile.TarInfo(name=symlink_member)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "/etc/passwd"
+                tf.addfile(ti)
+        raw = buf.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        b64 = base64.b64encode(raw).decode("ascii")
+        return raw, [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={sha} bytes={len(raw)}",
+            *[f"[worker-0] {b64[i : i + 76]}" for i in range(0, len(b64), 76)],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}",
+        ]
+
+    def _run_case(case_name: str, monitor_lines: list[str], outcome: str = "success"):
+        case_dir = tmp_path / case_name
+        art_dir = case_dir / "artifacts"
+        log_dir = case_dir / "logs"
+        (log_dir / "job-1").mkdir(parents=True)
+        (log_dir / "job-1" / "monitor.log").write_text(
+            "\n".join(monitor_lines) + "\n", encoding="utf-8"
+        )
+        res = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", collect["run"]],
+            env={
+                **os.environ,
+                "ARTIFACT_MODE": collect["env"]["ARTIFACT_MODE"],
+                "ART_NONCE": nonce,
+                "LOG_DIR": str(log_dir),
+                "JOB_NAME": "job-1",
+                "PPU_CI_ARTIFACT_DIR": str(art_dir),
+                "WORKER_OUTCOME": outcome,
+            },
+            capture_output=True,
+            text=True,
+        )
+        return res, art_dir
+
+    # 1. Valid bundle restores 0600 regular files.
+    _, valid_lines = _encode_tar(valid_files)
+    res_ok, art_ok = _run_case("valid", ["[worker-0] hello", *valid_lines])
+    assert res_ok.returncode == 0, res_ok.stderr
+    for rel_name, content in valid_files.items():
+        p = art_ok / rel_name
+        assert p.is_file() and not p.is_symlink()
+        assert p.read_bytes() == content
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+    # 2. Missing bundle fails closed on success, allowed on worker failure.
+    res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")
+    assert res_missing.returncode != 0
+    assert list(art_missing.iterdir()) == []
+
+    res_fail_worker, _ = _run_case("missing_fail", ["[worker-0] boom"], "failure")
+    assert res_fail_worker.returncode == 0
+
+    # 3. Truncated bundle (missing END line) fails even if worker outcome is failure.
+    _, valid_for_trunc = _encode_tar(valid_files)
+    res_trunc, art_trunc = _run_case("trunc", valid_for_trunc[:-1], "failure")
+    assert res_trunc.returncode != 0
+    assert list(art_trunc.iterdir()) == []
+
+    # 4. Symlink inside tar fails closed and leaves zero extracted files.
+    sym_name = next(iter(valid_files)) + ".sym"
+    _, sym_lines = _encode_tar(valid_files, symlink_member=sym_name)
+    res_sym, art_sym = _run_case("sym", sym_lines, "success")
+    assert res_sym.returncode != 0
+    assert not any(art_sym.rglob("*"))
+
+    # 5. Disallowed / traversal entry fails closed.
+    _, bad_name_lines = _encode_tar({**valid_files, "../evil.txt": b"x"})
+    res_bad, art_bad = _run_case("bad_name", bad_name_lines, "success")
+    assert res_bad.returncode != 0
+    assert not any(art_bad.rglob("*"))
+
+    # 6. Missing required artifact on successful worker fails closed.
+    _, miss_req_lines = _encode_tar(missing_req_files)
+    res_req, _ = _run_case("miss_req", miss_req_lines, "success")
+    assert res_req.returncode != 0
+
+
+def test_e2e_select_repo_root_rejects_symlinks_and_escapes(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+    try:
+        import ppu_e2e_select as select
+    finally:
+        sys.path.pop(0)
+
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("schema_version: ppu-serving/v1\n", encoding="utf-8")
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "tests/ppu/policy/models").mkdir(parents=True)
+    (fake_repo / "tests/ppu/recipes").mkdir(parents=True)
+    pol = fake_repo / "tests/ppu/policy/models/demo.yaml"
+    pol.write_text(
+        "schema_version: ppu-test-policy/v1\n"
+        "model_id: Qwen/Qwen3-0.6B\n"
+        "hardware: zhenwu_m890\n"
+        "recipe: tests/ppu/recipes/escape.yaml\n"
+        "tiers:\n  fast_sanity:\n    pr_default: true\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "tests/ppu/recipes/escape.yaml").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        select.build_recipe_matrix(
+            "", tier="fast_sanity", pr_default=True, repo_root=fake_repo
+        )
+
+    (fake_repo / "tests/ppu/recipes/escape.yaml").unlink()
+    pol.write_text(
+        "schema_version: ppu-test-policy/v1\n"
+        "model_id: Qwen/Qwen3-0.6B\n"
+        "hardware: zhenwu_m890\n"
+        "recipe: ../../../outside.yaml\n"
+        "tiers:\n  fast_sanity:\n    pr_default: true\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="relative without '\\.\\.'"):
+        select.build_recipe_matrix(
+            "", tier="fast_sanity", pr_default=True, repo_root=fake_repo
+        )

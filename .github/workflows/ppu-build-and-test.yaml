@@ -135,14 +135,18 @@ jobs:
           path: ${{ steps.workspace.outputs.trusted_rel }}
           persist-credentials: false
 
+      - name: Verify trusted CI scripts revision
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
+        run: test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
+
       - name: Set the CI runtime image
         if: github.event_name != 'pull_request'
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
         run: |
-          test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
           python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
       - name: Validate trusted PPU runtime image config
@@ -203,16 +207,14 @@ jobs:
           CHANGED_FILES_JSON: ${{ inputs.changed_files || '' }}
         run: |
           source_dir="$(realpath "${SOURCE_DIR}")"
-          selector_path="${source_dir}/scripts/ci/ppu_e2e_select.py"
-          trusted_select="${TRUSTED_DIR:+${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py}"
+          trusted_select="$(realpath "${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py")"
           extra_args=()
           changed_file=""
+          venv_dir=""
+          trap 'rm -rf "${changed_file:-}" "${venv_dir:-}"' EXIT
           allow_empty=false
-          trap 'rm -f "${changed_file:-}"' EXIT
           if [[ "${RUN_ALL_TESTS:-false}" == true ]]; then
-            if [[ -f "$selector_path" ]] && grep -Fq -- '--include-all' "$selector_path"; then
-              extra_args+=(--include-all)
-            fi
+            extra_args+=(--include-all)
           elif [[ -n "${CHANGED_FILES_JSON:-}" ]]; then
             changed_file="$(mktemp "${RUNNER_TEMP:-/tmp}/changed-files.XXXXXX")"
             allow_empty="$(python3 -I - "$changed_file" "${trusted_select}" <<'PY'
@@ -239,14 +241,18 @@ jobs:
           print("true" if allowed else "false")
           PY
           )"
-            if [[ -f "$selector_path" ]] && grep -Fq -- '--changed-files-file' "$selector_path"; then
-              extra_args+=(--changed-files-file "${changed_file}")
-            fi
-          elif [[ -f "$selector_path" ]] && grep -Fq -- '--pr-default' "$selector_path"; then
+            extra_args+=(--changed-files-file "${changed_file}")
+          else
             extra_args+=(--pr-default)
           fi
-          python3 -s -c 'import yaml' >/dev/null 2>&1 || python3 -m pip install --quiet --no-cache-dir PyYAML
-          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 python3 -s -B "${selector_path}" --recipes "" fast_sanity ${extra_args[@]+"${extra_args[@]}"})"
+          py_bin="python3"
+          if ! python3 -I -c 'import yaml' >/dev/null 2>&1; then
+            venv_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pyyaml-venv.XXXXXX")"
+            python3 -m venv "$venv_dir"
+            "$venv_dir/bin/pip" install --quiet --no-cache-dir PyYAML
+            py_bin="$venv_dir/bin/python"
+          fi
+          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 "$py_bin" -I -B "${trusted_select}" --recipes "" fast_sanity --repo-root "${source_dir}" ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
             exit 1

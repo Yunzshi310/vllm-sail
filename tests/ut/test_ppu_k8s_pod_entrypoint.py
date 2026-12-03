@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import base64
+import hashlib
+import io
 import os
+import re
 import stat
 import subprocess
+import sys
 import tarfile
 from pathlib import Path
 
@@ -12,6 +17,7 @@ ENTRYPOINT = ROOT / "scripts" / "ci" / "ppu_k8s_pod_entrypoint.sh"
 VLLM_SHA = "1" * 40
 SAIL_SHA = "2" * 40
 CANDIDATE_SHA = "3" * 40
+ART_NONCE = "0123456789abcdef0123456789abcdef"
 
 
 def _write_exec(path: Path, body: str) -> None:
@@ -23,8 +29,13 @@ def _write_exec(path: Path, body: str) -> None:
 def _setup_staged_workspace(tmp_path: Path, mode: str) -> tuple[Path, Path, Path]:
     staged = tmp_path / "staged"
     container_root = tmp_path / "container_root"
-    exchange = tmp_path / "exchange"
-    exchange.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(
+        f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8"
+    )
+    py_shim.chmod(0o755)
 
     src = staged / ".ppu-test-source-100-1"
     (src / ".github").mkdir(parents=True)
@@ -42,7 +53,49 @@ def _setup_staged_workspace(tmp_path: Path, mode: str) -> tuple[Path, Path, Path
         (upstream / "vllm").mkdir(parents=True)
         (upstream / "vllm" / "__init__.py").write_text("", encoding="utf-8")
 
-    return staged, container_root, exchange
+    return staged, container_root, bin_dir
+
+
+def _extract_stdout_bundle(stdout: str, nonce: str = ART_NONCE) -> dict[str, bytes]:
+    begin_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
+    )
+    end_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32})$")
+    in_bundle = False
+    sha = None
+    size = None
+    chunks = []
+    found = None
+    for line in stdout.splitlines():
+        m_begin = begin_re.match(line)
+        if m_begin and m_begin.group(1) == nonce:
+            assert not in_bundle
+            in_bundle = True
+            sha = m_begin.group(2)
+            size = int(m_begin.group(3))
+            chunks = []
+            continue
+        m_end = end_re.match(line)
+        if in_bundle and m_end and m_end.group(1) == nonce:
+            found = (sha, size, "".join(chunks))
+            in_bundle = False
+            continue
+        if in_bundle:
+            chunks.append(line.strip())
+    assert not in_bundle
+    assert found is not None, f"Missing bundle in stdout:\n{stdout}"
+    declared_sha, declared_size, b64_payload = found
+    raw = base64.b64decode(b64_payload, validate=True)
+    assert len(raw) == declared_size
+    assert hashlib.sha256(raw).hexdigest() == declared_sha
+    members = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            assert not member.issym()
+            assert not member.islnk()
+            if member.isreg():
+                members[member.name] = tf.extractfile(member).read()
+    return members
 
 
 def test_k8s_pod_entrypoint_bash_syntax():
@@ -97,7 +150,7 @@ def test_k8s_pod_entrypoint_bash_syntax():
 def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     tmp_path, mode, inner_script, extra_env
 ):
-    staged, container_root, exchange = _setup_staged_workspace(tmp_path, mode)
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
     src = staged / ".ppu-test-source-100-1"
 
     hf_home = tmp_path / "hf_cache"
@@ -120,17 +173,18 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
         'mkdir -p "${out_dir}"\n'
         f'printf "mode={mode} cvd=%s vllm=%s sail=%s\\n" '
         '"$CUDA_VISIBLE_DEVICES" "$EXPECTED_VLLM_COMMIT" "$EXPECTED_SAIL_COMMIT" '
-        '> "${out_dir}/probe.txt"\n',
+        '> "${out_dir}/probe.txt"\n'
+        'ln -s /etc/passwd "${out_dir}/ignored-symlink.log"\n',
     )
 
     env = {
         **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "SOURCE_DIR": str(staged),
         "SAIL_K8S_CONTAINER_ROOT": str(container_root),
-        "SAIL_K8S_ALLOW_LOCAL_EXCHANGE": "1",
         "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
         "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
-        "SAIL_K8S_ART_EXCHANGE_DIR": str(exchange),
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
         "PPU_CI_SOURCE_SHA": SAIL_SHA,
         "PPU_CI_DEVICE_COUNT": "1",
         "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
@@ -146,27 +200,58 @@ def test_k8s_pod_entrypoint_dispatches_modes_preserves_cvd_and_packs_artifacts(
     )
     assert res.returncode == 0, res.stderr
 
-    tarball = exchange / "artifacts.tar.gz"
-    assert tarball.is_file()
-    unpack = tmp_path / "unpacked"
-    unpack.mkdir()
-    with tarfile.open(tarball, "r:gz") as tf:
-        tf.extractall(unpack)
-    expected_probe = (
-        unpack / "reuse" / "probe.txt"
-        if mode == "upstream-reuse"
-        else unpack / "probe.txt"
-    )
-    assert expected_probe.is_file()
+    members = _extract_stdout_bundle(res.stdout)
+    expected_key = "reuse/probe.txt" if mode == "upstream-reuse" else "probe.txt"
+    assert expected_key in members
+    assert "ignored-symlink.log" not in members
+    assert "reuse/ignored-symlink.log" not in members
     expected_vllm = extra_env.get("PPU_CI_EXPECTED_VLLM_COMMIT", VLLM_SHA)
     assert (
-        expected_probe.read_text(encoding="utf-8").strip()
+        members[expected_key].decode("utf-8").strip()
         == f"mode={mode} cvd=3 vllm={expected_vllm} sail={SAIL_SHA}"
     )
 
 
+def test_k8s_pod_entrypoint_collects_smoke_serve_log_from_tmp(tmp_path):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "model-test")
+    src = staged / ".ppu-test-source-100-1"
+    hf_home = tmp_path / "hf_cache"
+    (hf_home / "hub").mkdir(parents=True)
+    smoke_log = tmp_path / "vllm_serve.log"
+
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_e2e_smoke.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'printf "smoke-serve-ok\\n" > "{smoke_log}"\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "SAIL_K8S_SMOKE_SERVE_LOG": str(smoke_log),
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "true",
+        "HF_HOME": str(hf_home),
+        "MODEL_ID": "Qwen/Qwen3-30B-A3B",
+        "SERVED_NAME": "qwen3",
+        "TP_SIZE": "1",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "model-test"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+    members = _extract_stdout_bundle(res.stdout)
+    assert members == {"serve.log": b"smoke-serve-ok\n"}
+
+
 def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
-    staged, container_root, exchange = _setup_staged_workspace(tmp_path, "pin-ut")
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
     src = staged / ".ppu-test-source-100-1"
     _write_exec(
         src / "scripts" / "ci" / "ppu_pin_ut.sh",
@@ -177,13 +262,13 @@ def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
     )
     env = {
         **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "SOURCE_DIR": str(staged),
         "SAIL_K8S_CONTAINER_ROOT": str(container_root),
-        "SAIL_K8S_ALLOW_LOCAL_EXCHANGE": "1",
         "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
         "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
         "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
-        "SAIL_K8S_ART_EXCHANGE_DIR": str(exchange),
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
         "PPU_CI_SOURCE_SHA": SAIL_SHA,
         "PPU_CI_DEVICE_COUNT": "1",
         "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
@@ -192,10 +277,8 @@ def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
         ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
     )
     assert res.returncode == 17
-    tarball = exchange / "artifacts.tar.gz"
-    assert tarball.is_file()
-    with tarfile.open(tarball, "r:gz") as tf:
-        assert "./pin-ut.log" in tf.getnames()
+    members = _extract_stdout_bundle(res.stdout)
+    assert members == {"pin-ut.log": b"partial-log\n"}
 
 
 @pytest.mark.parametrize(
@@ -211,27 +294,24 @@ def test_k8s_pod_entrypoint_packs_partial_artifacts_on_failure(tmp_path):
         ),
         (
             "pin-ut",
-            {
-                "SAIL_K8S_ALLOW_LOCAL_EXCHANGE": "0",
-                "SAIL_K8S_ART_EXCHANGE_DIR": "/tmp/bad",
-            },
-            "run-scoped NAS exchange directory",
+            {"SAIL_K8S_ART_NONCE": "not-a-valid-hex-nonce"},
+            "SAIL_K8S_ART_NONCE must be a 32-character lowercase hex nonce",
         ),
     ],
 )
 def test_k8s_pod_entrypoint_rejects_invalid_inputs(
     tmp_path, mode, overrides, expected_err
 ):
-    staged, container_root, exchange = _setup_staged_workspace(tmp_path, "pin-ut")
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
     env = {
         **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "SOURCE_DIR": str(staged),
         "SAIL_K8S_CONTAINER_ROOT": str(container_root),
-        "SAIL_K8S_ALLOW_LOCAL_EXCHANGE": "1",
         "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
         "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
         "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
-        "SAIL_K8S_ART_EXCHANGE_DIR": str(exchange),
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
         "PPU_CI_SOURCE_SHA": SAIL_SHA,
         "PPU_CI_DEVICE_COUNT": "1",
         "PPU_CI_REQUIRE_PR_ARTIFACT": "false",

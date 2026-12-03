@@ -12,7 +12,7 @@ esac
 : "${SOURCE_DIR:?SOURCE_DIR is required}"
 : "${SAIL_K8S_SOURCE_REL:?SAIL_K8S_SOURCE_REL is required}"
 : "${SAIL_K8S_WHEELS_REL:?SAIL_K8S_WHEELS_REL is required}"
-: "${SAIL_K8S_ART_EXCHANGE_DIR:?SAIL_K8S_ART_EXCHANGE_DIR is required}"
+: "${SAIL_K8S_ART_NONCE:?SAIL_K8S_ART_NONCE is required}"
 : "${PPU_CI_SOURCE_SHA:?PPU_CI_SOURCE_SHA is required}"
 : "${PPU_CI_DEVICE_COUNT:?PPU_CI_DEVICE_COUNT is required}"
 : "${PPU_CI_REQUIRE_PR_ARTIFACT:?PPU_CI_REQUIRE_PR_ARTIFACT is required}"
@@ -32,6 +32,11 @@ if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
     _validate_rel "SAIL_K8S_UPSTREAM_REL" "${SAIL_K8S_UPSTREAM_REL}"
 fi
 
+[[ "${SAIL_K8S_ART_NONCE}" =~ ^[0-9a-f]{32}$ ]] || {
+    echo "SAIL_K8S_ART_NONCE must be a 32-character lowercase hex nonce" >&2
+    exit 2
+}
+
 [[ "${PPU_CI_DEVICE_COUNT}" =~ ^[1-8]$ ]] || {
     echo "PPU_CI_DEVICE_COUNT must be between 1 and 8" >&2
     exit 2
@@ -40,19 +45,6 @@ fi
     echo "PPU_CI_REQUIRE_PR_ARTIFACT must be true or false" >&2
     exit 2
 }
-
-if [[ "${SAIL_K8S_ALLOW_LOCAL_EXCHANGE:-0}" != "1" ]]; then
-    [[ "${SAIL_K8S_ART_EXCHANGE_DIR}" == /wl_nas/devops/vllm-sail-ci-* || "${SAIL_K8S_ART_EXCHANGE_DIR}" == /mnt/wl_nas/devops/vllm-sail-ci-* ]] || {
-        echo "SAIL_K8S_ART_EXCHANGE_DIR must point to a run-scoped NAS exchange directory" >&2
-        exit 2
-    }
-fi
-
-pod_art_dir="${SAIL_K8S_ART_EXCHANGE_DIR}"
-if [[ "${pod_art_dir}" == /wl_nas/* && -d /mnt/wl_nas ]]; then
-    pod_art_dir="/mnt/wl_nas/${pod_art_dir#/wl_nas/}"
-fi
-mkdir -p "${pod_art_dir}"
 
 staged_root="$(realpath "${SOURCE_DIR}")"
 root_prefix="${SAIL_K8S_CONTAINER_ROOT:-}"
@@ -79,6 +71,7 @@ rm -rf "${source_dir}" "${wheels_dir}" "${artifacts_dir}"
 mv "${staged_root}/${SAIL_K8S_SOURCE_REL}" "${source_dir}"
 mv "${staged_root}/${SAIL_K8S_WHEELS_REL}" "${wheels_dir}"
 mkdir -p "${artifacts_dir}"
+chmod 0700 "${artifacts_dir}"
 
 if [[ "${mode}" == "pin-ut" || "${mode}" == "upstream-reuse" ]]; then
     if [[ ! -d "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" || -L "${staged_root}/${SAIL_K8S_UPSTREAM_REL}" ]]; then
@@ -97,14 +90,80 @@ cleanup_and_pack() {
     local code=$?
     trap - EXIT
     set +e
-    if [[ -d "${artifacts_dir}" && -d "${pod_art_dir}" ]]; then
-        local tmp_tar="${pod_art_dir}/.artifacts.tar.gz.tmp"
-        local final_tar="${pod_art_dir}/artifacts.tar.gz"
-        if tar czf "${tmp_tar}" -C "${artifacts_dir}" .; then
-            chmod 0644 "${tmp_tar}" >/dev/null 2>&1 || true
-            mv -f "${tmp_tar}" "${final_tar}" >/dev/null 2>&1 || rm -f "${tmp_tar}"
-        else
-            rm -f "${tmp_tar}"
+    local smoke_log="${SAIL_K8S_SMOKE_SERVE_LOG:-/tmp/vllm_serve.log}"
+    if [[ "${mode}" == "model-test" && ! -e "${artifacts_dir}/serve.log" && -f "${smoke_log}" && ! -L "${smoke_log}" ]]; then
+        cp "${smoke_log}" "${artifacts_dir}/serve.log" >/dev/null 2>&1 || true
+    fi
+    if [[ -d "${artifacts_dir}" && ! -L "${artifacts_dir}" ]]; then
+        local py_bin
+        py_bin="$(command -v python3 || command -v python || true)"
+        if [[ -n "${py_bin}" ]]; then
+            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" <<'PY'
+import base64
+import hashlib
+import io
+import os
+import stat
+import sys
+import tarfile
+
+art_root = os.path.realpath(sys.argv[1])
+nonce = sys.argv[2]
+max_log_bytes = 2 * 1024 * 1024
+max_other_bytes = 4 * 1024 * 1024
+max_total_bytes = 12 * 1024 * 1024
+total_bytes = 0
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+    for dirpath, dirs, files in os.walk(art_root, topdown=True, followlinks=False):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not os.path.islink(os.path.join(dirpath, d))
+        ]
+        for fname in sorted(files):
+            full = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            rel = os.path.relpath(full, art_root).replace(os.sep, "/")
+            cap = max_log_bytes if rel.endswith((".log", ".txt")) else max_other_bytes
+            try:
+                with open(full, "rb") as handle:
+                    if st.st_size > cap and rel.endswith((".log", ".txt")):
+                        handle.seek(st.st_size - cap)
+                        payload = b"[truncated to last 2 MiB]\n" + handle.read(cap)
+                    elif st.st_size > cap:
+                        payload = handle.read(cap)
+                    else:
+                        payload = handle.read()
+            except OSError:
+                continue
+            if total_bytes + len(payload) > max_total_bytes:
+                continue
+            total_bytes += len(payload)
+            info = tarfile.TarInfo(name=rel)
+            info.size = len(payload)
+            info.mode = 0o600
+            info.type = tarfile.REGTYPE
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            tf.addfile(info, io.BytesIO(payload))
+
+raw = buf.getvalue()
+digest = hashlib.sha256(raw).hexdigest()
+b64 = base64.b64encode(raw).decode("ascii")
+print(f"SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw)}", flush=True)
+for i in range(0, len(b64), 76):
+    print(b64[i:i + 76], flush=False)
+print(f"SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}", flush=True)
+PY
         fi
     fi
     exit "${code}"
