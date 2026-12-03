@@ -60,11 +60,17 @@ def _extract_stdout_bundle(stdout: str, nonce: str = ART_NONCE) -> dict[str, byt
     begin_re = re.compile(
         r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
     )
-    end_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32})$")
+    chunk_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
+    )
+    end_re = re.compile(
+        r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
+    )
     in_bundle = False
     sha = None
     size = None
     chunks = []
+    expected_seq = 0
     found = None
     for line in stdout.splitlines():
         m_begin = begin_re.match(line)
@@ -74,14 +80,22 @@ def _extract_stdout_bundle(stdout: str, nonce: str = ART_NONCE) -> dict[str, byt
             sha = m_begin.group(2)
             size = int(m_begin.group(3))
             chunks = []
-            continue
-        m_end = end_re.match(line)
-        if in_bundle and m_end and m_end.group(1) == nonce:
-            found = (sha, size, "".join(chunks))
-            in_bundle = False
+            expected_seq = 0
             continue
         if in_bundle:
-            chunks.append(line.strip())
+            m_chunk = chunk_re.match(line)
+            if m_chunk and m_chunk.group(1) == nonce:
+                assert int(m_chunk.group(2)) == expected_seq
+                chunks.append(m_chunk.group(3))
+                expected_seq += 1
+                continue
+            m_end = end_re.match(line)
+            if m_end and m_end.group(1) == nonce:
+                assert expected_seq == int(m_end.group(2))
+                found = (sha, size, "".join(chunks))
+                in_bundle = False
+                continue
+            continue
     assert not in_bundle
     assert found is not None, f"Missing bundle in stdout:\n{stdout}"
     declared_sha, declared_size, b64_payload = found
@@ -322,3 +336,79 @@ def test_k8s_pod_entrypoint_rejects_invalid_inputs(
     )
     assert res.returncode != 0
     assert expected_err in res.stderr
+
+
+def test_k8s_pod_entrypoint_packs_large_junit_xml_without_truncation(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    src = staged / ".ppu-test-source-100-1"
+    row = '<testcase classname="suite" name="test_case_' + ("x" * 180) + '"/>\n'
+    repeat = (4_200_000 // len(row)) + 10
+    xml_body = (
+        f'<testsuite tests="{repeat}">\n' + (row * repeat) + "</testsuite>\n"
+    ).encode("utf-8")
+    assert len(xml_body) > 4 * 1024 * 1024
+    raw_xml = tmp_path / "large-pin-ut.xml"
+    raw_xml.write_bytes(xml_body)
+
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_pin_ut.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'cp "{raw_xml}" "${{UT_RESULTS_DIR}}/pin-ut.xml"\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode == 0, res.stderr
+    members = _extract_stdout_bundle(res.stdout)
+    assert members["pin-ut.xml"] == xml_body
+    root = ET.fromstring(members["pin-ut.xml"].decode("utf-8"))
+    assert root.tag == "testsuite"
+
+
+def test_k8s_pod_entrypoint_rejects_oversized_structured_artifact(tmp_path):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, "pin-ut")
+    src = staged / ".ppu-test-source-100-1"
+    _write_exec(
+        src / "scripts" / "ci" / "ppu_pin_ut.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'truncate -s 25165888 "${UT_RESULTS_DIR}/pin-ut.xml" 2>/dev/null || '
+        'dd if=/dev/zero of="${UT_RESULTS_DIR}/pin-ut.xml" bs=1 seek=25165887 count=1 status=none\n',
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), "pin-ut"], env=env, capture_output=True, text=True
+    )
+    assert res.returncode != 0
+    assert (
+        f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {ART_NONCE} oversized_structured_artifact"
+        in res.stdout
+    )

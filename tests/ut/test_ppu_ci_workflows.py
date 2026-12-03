@@ -3014,10 +3014,14 @@ def test_recipe_retention_and_publication(
         nonce = "0123456789abcdef0123456789abcdef"
         digest = hashlib.sha256(raw_tar).hexdigest()
         b64 = base64.b64encode(raw_tar).decode("ascii")
+        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
         bundle_lines = [
             f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw_tar)}",
-            *[f"[worker-0] {b64[i : i + 76]}" for i in range(0, len(b64), 76)],
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}",
+            *[
+                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+                for idx, chunk in enumerate(chunks)
+            ],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
         ]
 
         k8s_log_dir = tmp_path / "k8s_logs"
@@ -5168,12 +5172,32 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
     assert '"${selector_path}"' not in recipe_matrix_step["run"]
 
     pr_device_jobs = {
-        "_ppu-pin-ut.yaml": ("pin-unit-tests", "pin-ut", "cluster"),
-        "_ppu-upstream-reuse.yaml": ("upstream-reuse", "upstream-reuse", "cluster"),
-        "_ppu-recipe-fast-sanity.yaml": ("sanity", "recipe-sanity", "recipe"),
-        "_ppu-model-tests.yaml": ("e2e", "model-test", "cluster"),
+        "_ppu-pin-ut.yaml": ("pin-unit-tests", "pin-ut", "cluster", None),
+        "_ppu-upstream-reuse.yaml": (
+            "upstream-reuse",
+            "upstream-reuse",
+            "cluster",
+            "/nas_aisw/datasets/hf_cache:/nas_aisw/datasets/hf_cache:ro,/nas_aisw/datasets/checkpoints/LLM:/nas_aisw/datasets/checkpoints/LLM:ro",
+        ),
+        "_ppu-recipe-fast-sanity.yaml": (
+            "sanity",
+            "recipe-sanity",
+            "recipe",
+            "/nas_aisw/datasets:/nas_aisw/datasets:ro,/nas_aisw/vllmci_dgcache:/nas_aisw/vllmci_dgcache:rw",
+        ),
+        "_ppu-model-tests.yaml": (
+            "e2e",
+            "model-test",
+            "cluster",
+            "/nas_aisw/datasets:/nas_aisw/datasets:ro",
+        ),
     }
-    for filename, (job_id, mode, cluster_step_id) in pr_device_jobs.items():
+    for filename, (
+        job_id,
+        mode,
+        cluster_step_id,
+        expected_vols,
+    ) in pr_device_jobs.items():
         wf_text = (WORKFLOWS / filename).read_text(encoding="utf-8")
         assert "0777" not in wf_text
         assert "art_exchange" not in wf_text
@@ -5226,6 +5250,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["nnodes"] == 0
         assert with_cfg["node_selector"] == "board-type=ZW-M890P"
         assert with_cfg["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+        assert with_cfg["default_nas_mounts"] == "none"
+        assert with_cfg.get("host_volumes") == expected_vols
         assert with_cfg["source_dir"] == "/workspace/staged"
         assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
         assert int(with_cfg["timeout_minutes"]) > 0
@@ -5249,6 +5275,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert collect_step["env"]["ARTIFACT_MODE"] == mode
         collect_script = collect_step["run"]
         assert "SAIL_K8S_ARTIFACT_BUNDLE_BEGIN" in collect_script
+        assert "SAIL_K8S_ARTIFACT_BUNDLE_CHUNK" in collect_script
         assert "O_NOFOLLOW" in collect_script
 
         if filename == "_ppu-recipe-fast-sanity.yaml":
@@ -5363,10 +5390,14 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         raw = buf.getvalue()
         sha = hashlib.sha256(raw).hexdigest()
         b64 = base64.b64encode(raw).decode("ascii")
+        chunks = [b64[i : i + 76] for i in range(0, len(b64), 76)]
         return raw, [
             f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={sha} bytes={len(raw)}",
-            *[f"[worker-0] {b64[i : i + 76]}" for i in range(0, len(b64), 76)],
-            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}",
+            *[
+                f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}"
+                for idx, chunk in enumerate(chunks)
+            ],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}",
         ]
 
     def _run_case(case_name: str, monitor_lines: list[str], outcome: str = "success"):
@@ -5434,6 +5465,176 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     _, miss_req_lines = _encode_tar(missing_req_files)
     res_req, _ = _run_case("miss_req", miss_req_lines, "success")
     assert res_req.returncode != 0
+
+    # 7. Interleaved cluster-run monitor status lines inside the bundle do not corrupt decoding.
+    _, inter_lines = _encode_tar(valid_files)
+    interleaved = [
+        "Streaming worker-0 logs; waiting for all 1 worker pods to finish",
+        "[worker-0] worker start",
+        inter_lines[0],
+        "30s elapsed - starting=0 running=1 succeeded=0 failed=0",
+        inter_lines[1],
+        "All worker pods succeeded",
+        *inter_lines[2:],
+    ]
+    res_inter, art_inter = _run_case("interleaved_monitor", interleaved, "success")
+    assert res_inter.returncode == 0, res_inter.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_inter / rel_name).read_bytes() == content
+
+    # 8. Interleaved stray worker-0 line between chunks does not corrupt decoding.
+    stray_lines = [
+        "[worker-0] worker start",
+        inter_lines[0],
+        "[worker-0] INFO shutdown",
+        *inter_lines[1:],
+    ]
+    res_stray, art_stray = _run_case("interleaved_worker", stray_lines, "success")
+    assert res_stray.returncode == 0, res_stray.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_stray / rel_name).read_bytes() == content
+    if wf_file in {"_ppu-model-tests.yaml", "_ppu-recipe-fast-sanity.yaml"}:
+        assert "INFO shutdown" in (art_stray / "runtime.log").read_text(
+            encoding="utf-8"
+        )
+
+    # 9. Chunk framing tamper / error marker fails closed with zero extracted artifacts.
+    tamper_cases = {
+        "wrong_seq": [
+            inter_lines[0],
+            inter_lines[1].replace(f" {nonce} 0 ", f" {nonce} 1 ", 1),
+            *inter_lines[2:],
+        ],
+        "wrong_count": [
+            *inter_lines[:-1],
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks=999",
+        ],
+        "err_marker": [
+            f"[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_ERROR {nonce} oversized_structured_artifact"
+        ],
+    }
+    for case_name, bad_lines in tamper_cases.items():
+        res_bad_chunk, art_bad_chunk = _run_case(case_name, bad_lines, "success")
+        assert res_bad_chunk.returncode != 0
+        assert not any(art_bad_chunk.rglob("*"))
+
+    # 10. Failed worker log group fallback decodes timestamped lines cleanly while ignoring monitor status lines.
+    fallback_lines = [
+        "2 pods failed; inspecting events",
+        "::group::Failed worker log: job-1-worker-0",
+        "2026-12-03T14:30:00.100000000Z failure preamble",
+        *[
+            "2026-12-03T14:30:01.000000000Z " + line[len("[worker-0] ") :]
+            for line in inter_lines
+        ],
+        "::endgroup::",
+        "All worker pods finished",
+    ]
+    res_fb, art_fb = _run_case("failed_fallback", fallback_lines, "failure")
+    assert res_fb.returncode == 0, res_fb.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_fb / rel_name).read_bytes() == content
+
+
+def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(
+    tmp_path,
+):
+    import xml.etree.ElementTree as ET
+
+    entrypoint = ROOT / "scripts" / "ci" / "ppu_k8s_pod_entrypoint.sh"
+    staged = tmp_path / "staged"
+    container_root = tmp_path / "container_root"
+    src = staged / ".ppu-test-source-100-1"
+    (src / ".github").mkdir(parents=True)
+    (src / ".github" / "vllm-main-verified.commit").write_text(
+        ("1" * 40) + "\n", encoding="utf-8"
+    )
+    (src / "scripts" / "ci").mkdir(parents=True)
+    wheels = staged / ".ppu-test-wheels-100-1"
+    wheels.mkdir(parents=True)
+    upstream = staged / ".ppu-test-upstream-100-1"
+    (upstream / "vllm").mkdir(parents=True)
+    (upstream / "vllm" / "__init__.py").write_text("", encoding="utf-8")
+
+    row = '<testcase classname="suite" name="case_' + ("y" * 180) + '"/>\n'
+    repeat = (4_200_000 // len(row)) + 10
+    xml_body = (
+        f'<testsuite tests="{repeat}">\n' + (row * repeat) + "</testsuite>\n"
+    ).encode("utf-8")
+    assert len(xml_body) > 4 * 1024 * 1024
+    raw_xml = tmp_path / "pin-ut.xml"
+    raw_xml.write_bytes(xml_body)
+
+    inner = src / "scripts" / "ci" / "ppu_pin_ut.sh"
+    inner.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        f'cp "{raw_xml}" "${{UT_RESULTS_DIR}}/pin-ut.xml"\n'
+        'printf "pin-ut ok\\n" > "${UT_RESULTS_DIR}/pin-ut.log"\n'
+        'printf "env ok\\n" > "${UT_RESULTS_DIR}/environment.log"\n',
+        encoding="utf-8",
+    )
+    inner.chmod(0o755)
+
+    nonce = "0123456789abcdef0123456789abcdef"
+    res = subprocess.run(
+        ["bash", str(entrypoint), "pin-ut"],
+        env={
+            **os.environ,
+            "SOURCE_DIR": str(staged),
+            "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+            "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+            "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+            "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+            "SAIL_K8S_ART_NONCE": nonce,
+            "PPU_CI_SOURCE_SHA": "2" * 40,
+            "PPU_CI_DEVICE_COUNT": "1",
+            "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    monitor_lines = []
+    for idx, line in enumerate(res.stdout.splitlines()):
+        monitor_lines.append(f"[worker-0] {line}")
+        if idx > 0 and idx % 20 == 0:
+            monitor_lines.append(
+                f"{idx}s elapsed - starting=0 running=1 succeeded=0 failed=0"
+            )
+    monitor_lines.append("All worker pods succeeded")
+
+    log_dir = tmp_path / "logs"
+    art_dir = tmp_path / "artifacts"
+    (log_dir / "job-1").mkdir(parents=True)
+    (log_dir / "job-1" / "monitor.log").write_text(
+        "\n".join(monitor_lines) + "\n", encoding="utf-8"
+    )
+
+    collect = next(
+        s
+        for s in workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]["steps"]
+        if s.get("name") == "Collect and validate K8s pod artifacts"
+    )
+    col_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", collect["run"]],
+        env={
+            **os.environ,
+            "ARTIFACT_MODE": "pin-ut",
+            "ART_NONCE": nonce,
+            "LOG_DIR": str(log_dir),
+            "JOB_NAME": "job-1",
+            "PPU_CI_ARTIFACT_DIR": str(art_dir),
+            "WORKER_OUTCOME": "success",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert col_res.returncode == 0, col_res.stderr
+    restored = (art_dir / "pin-ut.xml").read_bytes()
+    assert restored == xml_body
+    assert ET.fromstring(restored.decode("utf-8")).tag == "testsuite"
 
 
 def test_e2e_select_repo_root_rejects_symlinks_and_escapes(tmp_path):

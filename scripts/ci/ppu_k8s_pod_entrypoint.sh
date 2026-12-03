@@ -98,7 +98,8 @@ cleanup_and_pack() {
         local py_bin
         py_bin="$(command -v python3 || command -v python || true)"
         if [[ -n "${py_bin}" ]]; then
-            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" <<'PY'
+            local pack_rc=0
+            "${py_bin}" -I -B - "${artifacts_dir}" "${SAIL_K8S_ART_NONCE}" <<'PY' || pack_rc=$?
 import base64
 import hashlib
 import io
@@ -110,60 +111,78 @@ import tarfile
 art_root = os.path.realpath(sys.argv[1])
 nonce = sys.argv[2]
 max_log_bytes = 2 * 1024 * 1024
-max_other_bytes = 4 * 1024 * 1024
-max_total_bytes = 12 * 1024 * 1024
+max_structured_bytes = 24 * 1024 * 1024
+max_total_bytes = 32 * 1024 * 1024
 total_bytes = 0
+
+entries = []
+for dirpath, dirs, files in os.walk(art_root, topdown=True, followlinks=False):
+    dirs[:] = [
+        d for d in sorted(dirs)
+        if not os.path.islink(os.path.join(dirpath, d))
+    ]
+    for fname in sorted(files):
+        full = os.path.join(dirpath, fname)
+        try:
+            st = os.lstat(full)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        rel = os.path.relpath(full, art_root).replace(os.sep, "/")
+        is_log = rel.endswith((".log", ".txt"))
+        entries.append((is_log, rel, full, st.st_size))
+
+entries.sort(key=lambda item: (item[0], item[1]))
 
 buf = io.BytesIO()
 with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-    for dirpath, dirs, files in os.walk(art_root, topdown=True, followlinks=False):
-        dirs[:] = [
-            d for d in sorted(dirs)
-            if not os.path.islink(os.path.join(dirpath, d))
-        ]
-        for fname in sorted(files):
-            full = os.path.join(dirpath, fname)
-            try:
-                st = os.lstat(full)
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            rel = os.path.relpath(full, art_root).replace(os.sep, "/")
-            cap = max_log_bytes if rel.endswith((".log", ".txt")) else max_other_bytes
-            try:
-                with open(full, "rb") as handle:
-                    if st.st_size > cap and rel.endswith((".log", ".txt")):
-                        handle.seek(st.st_size - cap)
-                        payload = b"[truncated to last 2 MiB]\n" + handle.read(cap)
-                    elif st.st_size > cap:
-                        payload = handle.read(cap)
-                    else:
-                        payload = handle.read()
-            except OSError:
-                continue
-            if total_bytes + len(payload) > max_total_bytes:
-                continue
-            total_bytes += len(payload)
-            info = tarfile.TarInfo(name=rel)
-            info.size = len(payload)
-            info.mode = 0o600
-            info.type = tarfile.REGTYPE
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            tf.addfile(info, io.BytesIO(payload))
+    for is_log, rel, full, fsize in entries:
+        if not is_log and (fsize > max_structured_bytes or total_bytes + fsize > max_total_bytes):
+            msg = f"Structured artifact {rel} exceeds size budget ({fsize} bytes)"
+            print(msg, file=sys.stderr, flush=True)
+            print(f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {nonce} oversized_structured_artifact rel={rel} bytes={fsize}", flush=True)
+            sys.exit(1)
+        try:
+            with open(full, "rb") as handle:
+                if is_log and fsize > max_log_bytes:
+                    handle.seek(fsize - max_log_bytes)
+                    payload = b"[truncated to last 2 MiB]\n" + handle.read(max_log_bytes)
+                else:
+                    payload = handle.read()
+        except OSError:
+            continue
+        if not is_log and (len(payload) > max_structured_bytes or total_bytes + len(payload) > max_total_bytes):
+            msg = f"Structured artifact {rel} exceeds size budget ({len(payload)} bytes)"
+            print(msg, file=sys.stderr, flush=True)
+            print(f"SAIL_K8S_ARTIFACT_BUNDLE_ERROR {nonce} oversized_structured_artifact rel={rel} bytes={len(payload)}", flush=True)
+            sys.exit(1)
+        if total_bytes + len(payload) > max_total_bytes:
+            continue
+        total_bytes += len(payload)
+        info = tarfile.TarInfo(name=rel)
+        info.size = len(payload)
+        info.mode = 0o600
+        info.type = tarfile.REGTYPE
+        info.mtime = 0
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        tf.addfile(info, io.BytesIO(payload))
 
 raw = buf.getvalue()
 digest = hashlib.sha256(raw).hexdigest()
 b64 = base64.b64encode(raw).decode("ascii")
+chunks = [b64[i:i + 76] for i in range(0, len(b64), 76)]
 print(f"SAIL_K8S_ARTIFACT_BUNDLE_BEGIN {nonce} sha256={digest} bytes={len(raw)}", flush=True)
-for i in range(0, len(b64), 76):
-    print(b64[i:i + 76], flush=False)
-print(f"SAIL_K8S_ARTIFACT_BUNDLE_END {nonce}", flush=True)
+for idx, chunk in enumerate(chunks):
+    print(f"SAIL_K8S_ARTIFACT_BUNDLE_CHUNK {nonce} {idx} {chunk}", flush=False)
+print(f"SAIL_K8S_ARTIFACT_BUNDLE_END {nonce} chunks={len(chunks)}", flush=True)
 PY
+            if [[ "${pack_rc}" -ne 0 && "${code}" -eq 0 ]]; then
+                code=${pack_rc}
+            fi
         fi
     fi
     exit "${code}"

@@ -256,6 +256,8 @@ jobs:
           execution_timeout_minutes: 80
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
+          default_nas_mounts: none
+          host_volumes: /nas_aisw/datasets:/nas_aisw/datasets:ro
           container_options: |
             shm_size: 32Gi
           command: |
@@ -328,38 +330,90 @@ jobs:
           begin_re = re.compile(
               r"^SAIL_K8S_ARTIFACT_BUNDLE_BEGIN ([0-9a-f]{32}) sha256=([0-9a-f]{64}) bytes=([0-9]+)$"
           )
-          end_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32})$")
-          ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+          chunk_re = re.compile(
+              r"^SAIL_K8S_ARTIFACT_BUNDLE_CHUNK ([0-9a-f]{32}) ([0-9]+) ([A-Za-z0-9+/=]+)$"
+          )
+          end_re = re.compile(
+              r"^SAIL_K8S_ARTIFACT_BUNDLE_END ([0-9a-f]{32}) chunks=([0-9]+)$"
+          )
+          err_re = re.compile(r"^SAIL_K8S_ARTIFACT_BUNDLE_ERROR ([0-9a-f]{32}) (.+)$")
+          ts_re = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z ")
 
-          plain_lines = []
-          bundles = []
-          in_bundle = False
-          cur_meta = None
-          cur_b64 = []
-          for raw_line in monitor_log.read_text(encoding="utf-8", errors="replace").splitlines():
-              line = raw_line[len("[worker-0] "):] if raw_line.startswith("[worker-0] ") else ts_re.sub("", raw_line, count=1)
-              m_begin = begin_re.match(line)
-              if m_begin and m_begin.group(1) == NONCE:
+          raw_lines = [
+              ln.rstrip("\r")
+              for ln in monitor_log.read_text(encoding="utf-8", errors="replace").split("\n")
+          ]
+          if raw_lines and raw_lines[-1] == "":
+              raw_lines.pop()
+
+          worker_stream = [
+              ln[len("[worker-0] "):] for ln in raw_lines if ln.startswith("[worker-0] ")
+          ]
+          failed_stream = []
+          in_w0_group = False
+          target_pod = f"{JOB_NAME}-worker-0" if JOB_NAME else None
+          for ln in raw_lines:
+              if ln.startswith("::group::Failed worker log: "):
+                  pod_name = ln[len("::group::Failed worker log: "):].strip()
+                  in_w0_group = (pod_name == target_pod) if target_pod else pod_name.endswith("-worker-0")
+                  continue
+              if ln == "::endgroup::":
+                  in_w0_group = False
+                  continue
+              if in_w0_group and ts_re.match(ln):
+                  failed_stream.append(ts_re.sub("", ln, count=1))
+
+          def _parse_stream(stream_lines):
+              parsed = []
+              plain = []
+              in_bundle = False
+              cur_meta = None
+              cur_b64 = []
+              expected_seq = 0
+              for line in stream_lines:
+                  m_err = err_re.match(line)
+                  if m_err and m_err.group(1) == NONCE:
+                      raise SystemExit(f"K8s artifact packer error: {m_err.group(2)}")
+                  m_begin = begin_re.match(line)
+                  if m_begin and m_begin.group(1) == NONCE:
+                      if in_bundle:
+                          raise SystemExit("Nested or truncated K8s artifact bundle")
+                      in_bundle = True
+                      cur_meta = (m_begin.group(2), int(m_begin.group(3)))
+                      cur_b64 = []
+                      expected_seq = 0
+                      continue
                   if in_bundle:
-                      raise SystemExit("Nested or truncated K8s artifact bundle")
-                  in_bundle = True
-                  cur_meta = (m_begin.group(2), int(m_begin.group(3)))
-                  cur_b64 = []
-                  continue
-              m_end = end_re.match(line)
-              if in_bundle and m_end and m_end.group(1) == NONCE:
-                  bundles.append((cur_meta[0], cur_meta[1], "".join(cur_b64)))
-                  in_bundle = False
-                  cur_meta = None
-                  cur_b64 = []
-                  continue
+                      m_chunk = chunk_re.match(line)
+                      if m_chunk and m_chunk.group(1) == NONCE:
+                          seq = int(m_chunk.group(2))
+                          if seq != expected_seq:
+                              raise SystemExit("Out-of-order or missing K8s artifact chunk")
+                          cur_b64.append(m_chunk.group(3))
+                          expected_seq += 1
+                          continue
+                      m_end = end_re.match(line)
+                      if m_end and m_end.group(1) == NONCE:
+                          if expected_seq != int(m_end.group(2)):
+                              raise SystemExit("K8s artifact bundle chunk count mismatch")
+                          parsed.append((cur_meta[0], cur_meta[1], "".join(cur_b64)))
+                          in_bundle = False
+                          cur_meta = None
+                          cur_b64 = []
+                          expected_seq = 0
+                          continue
+                      plain.append(line)
+                      continue
+                  plain.append(line)
               if in_bundle:
-                  cur_b64.append(line.strip())
-              else:
-                  plain_lines.append(line)
+                  raise SystemExit("Truncated K8s artifact bundle in monitor.log")
+              return parsed, plain
 
-          if in_bundle:
-              raise SystemExit("Truncated K8s artifact bundle in monitor.log")
+          bundles, plain_lines = _parse_stream(worker_stream)
+          if not bundles and failed_stream:
+              fb_bundles, fb_plain = _parse_stream(failed_stream)
+              if fb_bundles or not worker_stream:
+                  bundles, plain_lines = fb_bundles, fb_plain
 
           for child in list(art_path.iterdir()):
               if child.is_symlink() or not child.is_dir():
@@ -423,7 +477,7 @@ jobs:
                                   raise SystemExit(f"Disallowed file in K8s artifact bundle: {norm}")
                               if norm in extracted:
                                   raise SystemExit(f"Duplicate file in K8s artifact bundle: {norm}")
-                              if member.size > 8 * 1024 * 1024 or total_extracted + member.size > 32 * 1024 * 1024:
+                              if member.size > 24 * 1024 * 1024 or total_extracted + member.size > 32 * 1024 * 1024:
                                   raise SystemExit(f"Artifact file exceeds extraction budget: {norm}")
                               fobj = tf.extractfile(member)
                               if fobj is None:
