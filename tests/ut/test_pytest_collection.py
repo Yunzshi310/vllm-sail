@@ -13,10 +13,22 @@ ROOT = Path(__file__).parents[2]
 _RUNTIME_IMPORTORSKIP_TARGETS = frozenset({"torch", "vllm", "triton"})
 
 
+def _first_string_arg(node: ast.Call, kw_name: str) -> str | None:
+    target_node = node.args[0] if node.args else None
+    if target_node is None:
+        for kw in node.keywords:
+            if kw.arg == kw_name:
+                target_node = kw.value
+                break
+    if isinstance(target_node, ast.Constant) and isinstance(target_node.value, str):
+        return target_node.value
+    return None
+
+
 def _has_runtime_importorskip(source: str) -> bool:
     tree = ast.parse(source)
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not node.args:
+        if not isinstance(node, ast.Call):
             continue
         func = node.func
         is_importorskip = (
@@ -24,12 +36,8 @@ def _has_runtime_importorskip(source: str) -> bool:
         ) or (isinstance(func, ast.Attribute) and func.attr == "importorskip")
         if not is_importorskip:
             continue
-        first_arg = node.args[0]
-        if (
-            isinstance(first_arg, ast.Constant)
-            and isinstance(first_arg.value, str)
-            and first_arg.value.split(".")[0] in _RUNTIME_IMPORTORSKIP_TARGETS
-        ):
+        modname = _first_string_arg(node, "modname")
+        if modname and modname.split(".")[0] in _RUNTIME_IMPORTORSKIP_TARGETS:
             return True
     return False
 
@@ -48,18 +56,29 @@ def validate_skip_ppu_ut_partition(
             raise AssertionError(
                 f"{rel} has {pin_count} pin-UT items and must not skip PPU"
             )
-    for rel in sorted(p for p in skip_files if p.startswith("tests/ut/")):
+    ut_root = root / "tests" / "ut"
+    prefix_py_files = (
+        {
+            p.relative_to(root).as_posix()
+            for p in ut_root.rglob("*.py")
+            if p.is_file() and p.relative_to(root).as_posix().startswith(skip_prefixes)
+        }
+        if ut_root.is_dir()
+        else set()
+    )
+    checked_ut_files = sorted(
+        {p for p in skip_files if p.startswith("tests/ut/")} | prefix_py_files
+    )
+    for rel in checked_ut_files:
         target = root / rel
         if not target.is_file():
             raise AssertionError(f"SKIP_PPU_FILES entry does not exist: {rel}")
         if cpu_by_file.get(rel, 0) <= 0:
-            raise AssertionError(f"SKIP_PPU_FILES entry has no CPU UT items: {rel}")
+            raise AssertionError(f"SKIP_PPU entry has no CPU UT items: {rel}")
         if pin_by_file.get(rel, 0) != 0:
-            raise AssertionError(f"SKIP_PPU_FILES entry has pin-UT items: {rel}")
+            raise AssertionError(f"SKIP_PPU entry has pin-UT items: {rel}")
         if _has_runtime_importorskip(target.read_text(encoding="utf-8")):
-            raise AssertionError(
-                f"SKIP_PPU_FILES entry uses runtime importorskip: {rel}"
-            )
+            raise AssertionError(f"SKIP_PPU entry uses runtime importorskip: {rel}")
 
 
 def test_same_basename_modules_collect_together(tmp_path: Path) -> None:
@@ -229,5 +248,42 @@ def test_skip_ppu_ut_guard_rejects_pin_marked_or_runtime_skipped_files(
             skip_files={"tests/ut/test_runtime_skip.py"},
             skip_prefixes=(),
             cpu_by_file={"tests/ut/test_runtime_skip.py": 1},
+            pin_by_file={},
+        )
+
+    skip_kw_file = tmp_path / "tests" / "ut" / "test_runtime_kw_skip.py"
+    skip_kw_file.write_text(
+        'import pytest\n\ndef test_rt():\n    pytest.importorskip(modname="torch")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files={"tests/ut/test_runtime_kw_skip.py"},
+            skip_prefixes=(),
+            cpu_by_file={"tests/ut/test_runtime_kw_skip.py": 1},
+            pin_by_file={},
+        )
+
+    prefix_test = tmp_path / "tests" / "ut" / "fixtures" / "test_gdn_mtp_reference.py"
+    prefix_test.parent.mkdir(parents=True, exist_ok=True)
+    prefix_test.write_text(
+        'import pytest\ntorch = pytest.importorskip("torch")\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="no CPU UT items|runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files=set(),
+            skip_prefixes=("tests/ut/fixtures/",),
+            cpu_by_file={},
+            pin_by_file={},
+        )
+    with pytest.raises(AssertionError, match="runtime importorskip"):
+        validate_skip_ppu_ut_partition(
+            root=tmp_path,
+            skip_files=set(),
+            skip_prefixes=("tests/ut/fixtures/",),
+            cpu_by_file={"tests/ut/fixtures/test_gdn_mtp_reference.py": 1},
             pin_by_file={},
         )
