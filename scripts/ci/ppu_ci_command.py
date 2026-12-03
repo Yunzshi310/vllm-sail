@@ -15,6 +15,7 @@ from functools import cached_property
 COMMANDS = ("/ci run", "/ci run --allow-stale", "/ci retry", "/ci cancel")
 HELP = "Commands: " + ", ".join(f"`{command}`" for command in COMMANDS)
 READY = {"ready", "ready-run-all-tests"}
+MAX_CHANGED_FILES_JSON_BYTES = 32 * 1024
 WRITE = {"write", "maintain", "admin"}
 WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
@@ -283,13 +284,6 @@ class Controller:
 
             self._path_cache[key] = best_effort(load)
         return self._path_cache[key]
-
-    def skips_ppu(self, pr, head_sha):
-        paths = self.changed_paths(pr, head_sha)
-        return paths is not None and all(
-            path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
-            for path in paths
-        )
 
     def reusable_wheels(self, sha):
         no_wheel = tuple(
@@ -597,12 +591,15 @@ class Controller:
         self.status(h, "pending", f"Running (attempt {attempt})")
         labels = [x.get("name") for x in pr.get("labels") or () if isinstance(x, dict)]
         force_all = "ready-run-all-tests" in labels
-        skip = (
-            False if force_all else best_effort(lambda: self.skips_ppu(pr, h)) is True
+        paths = None if force_all else best_effort(lambda: self.changed_paths(pr, h))
+        skip = paths is not None and all(
+            path in SKIP_PPU_FILES or path.startswith(SKIP_PPU_PREFIXES)
+            for path in paths
         )
-        paths = None if skip else best_effort(lambda: self.changed_paths(pr, h))
-        cjson = json.dumps(paths, separators=(",", ":")) if paths is not None else ""
-        run_all = force_all or (not skip and paths is None)
+        cjson = json.dumps(paths, separators=(",", ":")) if paths and not skip else ""
+        if len(cjson.encode("utf-8")) > MAX_CHANGED_FILES_JSON_BYTES:
+            cjson = ""
+        run_all = not skip and not cjson
         reused = None if skip else best_effort(lambda: self.reusable_wheels(h))
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")

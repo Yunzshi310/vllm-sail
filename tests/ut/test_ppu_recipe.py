@@ -1000,7 +1000,9 @@ def test_recipe_defaults_include_every_policy_defining_the_requested_tier(
             ]
             assert [
                 entry["key"]
-                for entry in ppu_e2e_select.build_recipe_matrix("", tier)["include"]
+                for entry in ppu_e2e_select.build_recipe_matrix(
+                    "", tier, pr_default=True
+                )["include"]
             ] == expected_default
         with pytest.raises(ValueError, match=f"{other}-only.*has no tier {tier!r}"):
             ppu_e2e_select.build_recipe_matrix(f"{other}-only", tier)

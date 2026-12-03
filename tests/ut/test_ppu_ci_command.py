@@ -3131,11 +3131,44 @@ def test_validate_emits_run_all_tests_and_changed_files_for_selector(
     )
     assert outputs["skip_ppu"] == "false"
     assert outputs["run_all_tests"] == expected_run_all
+    if expected_run_all == "true":
+        assert outputs["changed_files"] == ""
+        assert not any(path.endswith("/pulls/7/files") for _, path, _, _ in gh.calls)
+        return
     assert json.loads(outputs["changed_files"]) == [
         "tests/ppu/policy/models/glm-5.3-decode.yaml",
         "tests/ppu/README.md",
         "tests/ppu/OLD_README.md",
     ]
+
+
+@pytest.mark.parametrize("extra_byte", [False, True])
+def test_validate_bounds_changed_files_json(extra_byte, github_output):
+    # Both names of a rename and JSON escaping contribute to the wire size.
+    suffix = "源" * 80 + "/" + "a" * 21
+    files = [
+        {
+            "filename": f"src/{i:02}/{suffix}",
+            "previous_filename": f"old/{i:02}/{suffix}",
+            "status": "renamed",
+        }
+        for i in range(32)
+    ]
+    if not extra_byte:
+        files[-1]["filename"] = files[-1]["filename"][:-1]
+    names = [f[k] for f in files for k in ("filename", "previous_filename")]
+    encoded = json.dumps(names, separators=(",", ":"))
+    assert len(encoded.encode()) == 32768 + int(extra_byte)
+    control, gh, _ = executor_setup()
+    gh.add("GET", ROOT + "/pulls/7", {**PR, "changed_files": len(files)})
+    gh.page("/pulls/7/files", files)
+    control.validate()
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text().splitlines()
+    )
+    assert outputs["skip_ppu"] == "false"
+    assert outputs["run_all_tests"] == ("true" if extra_byte else "false")
+    assert outputs["changed_files"] == ("" if extra_byte else encoded)
 
 
 def test_validate_rejects_control_char_repo_path(github_output):

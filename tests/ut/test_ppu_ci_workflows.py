@@ -4660,6 +4660,27 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     docker.chmod(0o755)
     image_id = "sha256:" + "b" * 64
 
+    # A new workflow without path inputs opts into PR core selection explicitly.
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step["run"]],
+        env={
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "SOURCE_DIR": str(src_dir),
+            "IMAGE_ID": image_id,
+            "GITHUB_OUTPUT": str(tmp_path / "out-core"),
+            "RUN_ALL_TESTS": "false",
+            "CHANGED_FILES_JSON": "",
+        },
+        check=True,
+    )
+    assert json.loads(args_file.read_text())[-4:] == [
+        "--recipes",
+        "",
+        "fast_sanity",
+        "--pr-default",
+    ]
+
     # 1. RUN_ALL_TESTS=true passes --include-all without mounting changed files.
     out_all = tmp_path / "out-all"
     res_all = subprocess.run(
@@ -4680,6 +4701,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     assert res_all.returncode == 0, res_all.stderr
     argv_all = json.loads(args_file.read_text())
+    assert "--pr-default" not in argv_all
     assert "--include-all" in argv_all
     assert "--changed-files-file" not in argv_all
     assert "allow_empty=false" in out_all.read_text()
@@ -4778,6 +4800,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     assert res_legacy.returncode == 0, res_legacy.stderr
     argv_legacy = json.loads(args_file.read_text())
+    assert "--pr-default" not in argv_legacy
     assert "--include-all" not in argv_legacy
     assert "--changed-files-file" not in argv_legacy
 

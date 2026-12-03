@@ -14,12 +14,12 @@ models in each category. Unknown keys are rejected so a typo fails fast. The
 script emits ``matrix=<json>`` for smoke and ``accuracy_matrix=<json>`` for the
 GSM8K accuracy workflow.
 
-``--recipes [SLUGS] [TIER] [--include-all] [--changed-files-file PATH]`` instead
-selects the model policies under ``tests/ppu/policy/models`` that define the
-requested tier and emits ``recipe_matrix=<json>``. For ``fast_sanity``, only
-policies with ``tiers.fast_sanity.pr_default: true`` (the default) run on
-general code PRs unless ``--include-all``, ``SLUGS="all"``, explicit slugs, or
-``--changed-files-file`` wakes up matching derived or asset-touched policies. On
+``--recipes [SLUGS] [TIER]`` emits all runnable policies for the requested
+tier as ``recipe_matrix=<json>``, preserving the default-branch workflow
+contract. For Fast Sanity, ``--pr-default`` selects the core PR policies and
+``--changed-files-file PATH`` opts into path-based PR selection. Shared DP/EP
+implementation changes also select derived policies running DP with EP enabled.
+Explicit slugs select those policies; ``--include-all`` disables PR pruning. On
 scheduled Nightly, ``scheduled_legacy_accuracy_cases`` drops the legacy accuracy
 cases that a policy claims through its ``replaces_legacy_cases`` list; every
 claim must match the legacy case's checkpoint, golden key, board, device count,
@@ -65,6 +65,16 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/e2e/perf/baselines/README.md",
         "tests/ppu/AUTHORING.md",
         "tests/ppu/README.md",
+    }
+)
+_DP_EP_FILES = frozenset(
+    {
+        "vllm_sail/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py",
+        "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
+        "vllm_sail/patch/enhancement/deepep.py",
+        "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
+        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
+        "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
     }
 )
 _MODEL_CODE_PREFIXES = (
@@ -338,6 +348,18 @@ def _model_code_matches_recipe(path: str, recipe_path: str) -> bool:
     return False
 
 
+def _uses_dp_ep(resolved: dict) -> bool:
+    import ppu_recipe
+
+    return resolved["dp_size"] > 1 and ppu_recipe._effective_bool_flag(
+        ppu_recipe._parse_flag_entries(resolved["flags"]),
+        "--enable-expert-parallel",
+        ("--no-enable-expert-parallel", "--disable-expert-parallel"),
+        default=False,
+        context=resolved["model_id"],
+    )
+
+
 def _probe_targets_policy(
     probe_path: str, slug: str, pol_doc: dict, recipe_path: str
 ) -> bool:
@@ -410,6 +432,7 @@ def build_recipe_matrix(
     max_devices=None,
     changed_files=None,
     include_all: bool = False,
+    pr_default: bool = False,
 ) -> dict:
     """Select policies for the tier, applying fast_sanity pr_default and PR path pruning."""
     if models.strip() == "all":
@@ -418,12 +441,14 @@ def build_recipe_matrix(
     runnable = list(
         _recipe_entries(models, tier, hardware=hardware, max_devices=max_devices)
     )
-    if models.strip() or tier != "fast_sanity" or include_all:
+    prune_for_pr = pr_default or changed_files is not None
+    if models.strip() or tier != "fast_sanity" or include_all or not prune_for_pr:
         return {"include": [entry for entry, _, _ in runnable]}
 
     import ppu_recipe
 
     substantive, asset_only = _partition_changed_files(changed_files)
+    dp_ep_changed = not _DP_EP_FILES.isdisjoint(substantive)
 
     include = []
     for entry, _, resolved in runnable:
@@ -442,7 +467,12 @@ def build_recipe_matrix(
             _model_code_matches_recipe(path, entry["recipe_path"])
             for path in substantive
         )
-        if is_pr_default or asset_hit or code_hit:
+        if (
+            is_pr_default
+            or asset_hit
+            or code_hit
+            or (dp_ep_changed and _uses_dp_ep(resolved))
+        ):
             include.append(entry)
     return {"include": include}
 
@@ -503,6 +533,7 @@ def scheduled_legacy_accuracy_cases(selected: list) -> list:
 def main(argv: list) -> int:
     if argv and argv[0] == "--recipes":
         include_all = False
+        pr_default = False
         changed_files = None
         positionals = []
         idx = 1
@@ -510,6 +541,9 @@ def main(argv: list) -> int:
             token = argv[idx]
             if token == "--include-all":
                 include_all = True
+                idx += 1
+            elif token == "--pr-default":
+                pr_default = True
                 idx += 1
             elif token == "--changed-files-file":
                 if idx + 1 >= len(argv):
@@ -532,6 +566,7 @@ def main(argv: list) -> int:
             tier=tier,
             changed_files=changed_files,
             include_all=include_all,
+            pr_default=pr_default,
         )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")
         return 0

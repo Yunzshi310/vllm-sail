@@ -91,6 +91,9 @@ jobs:
           if [[ "$PR_MODE" != true && -z "${MODELS}" ]] &&
              grep -Fq -- '--include-all' scripts/ci/ppu_e2e_select.py; then
             extra_args+=(--include-all)
+          elif [[ "$PR_MODE" == true && -z "${MODELS}" ]] &&
+               grep -Fq -- '--pr-default' scripts/ci/ppu_e2e_select.py; then
+            extra_args+=(--pr-default)
           fi
           python3 scripts/ci/ppu_e2e_select.py --recipes "${MODELS}" "${TIER}" ${extra_args[@]+"${extra_args[@]}"} >> "$GITHUB_OUTPUT"
           printf 'ready_epoch=%s\n' "$(date +%s)" >> "$GITHUB_OUTPUT"

@@ -202,7 +202,7 @@ jobs:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
           IMAGE_ID: ${{ steps.image.outputs.image_id }}
-          RUN_ALL_TESTS: ${{ inputs.run_all_tests }}
+          RUN_ALL_TESTS: ${{ inputs.run_all_tests || contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') }}
           CHANGED_FILES_JSON: ${{ inputs.changed_files || '' }}
         run: |
           source_dir="$(realpath "${SOURCE_DIR}")"
@@ -248,6 +248,8 @@ jobs:
               extra_mounts+=(--mount "type=bind,source=${changed_file},target=/changed_files.txt,readonly")
               extra_args+=(--changed-files-file /changed_files.txt)
             fi
+          elif [[ -f "$selector_path" ]] && grep -Fq -- '--pr-default' "$selector_path"; then
+            extra_args+=(--pr-default)
           fi
           matrix_line="$(docker run --rm --runtime=runc --network=none --read-only \
             --cap-drop=ALL --security-opt=no-new-privileges \

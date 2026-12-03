@@ -1184,7 +1184,10 @@ def test_runtime_container_kernel_perf_mode() -> None:
 def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
     select = _load_select()
     default_keys = [
-        item["key"] for item in select.build_recipe_matrix("", "fast_sanity")["include"]
+        item["key"]
+        for item in select.build_recipe_matrix("", "fast_sanity", pr_default=True)[
+            "include"
+        ]
     ]
     all_keys = [
         item["key"]
@@ -1293,7 +1296,10 @@ def test_fast_sanity_asset_only_pr_prunes_unrelated_models(
 def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
     select = _load_select()
     default_set = {
-        item["key"] for item in select.build_recipe_matrix("", "fast_sanity")["include"]
+        item["key"]
+        for item in select.build_recipe_matrix("", "fast_sanity", pr_default=True)[
+            "include"
+        ]
     }
     generic = {
         item["key"]
@@ -1352,6 +1358,40 @@ def test_fast_sanity_code_pr_wakes_model_specific_derived_policies() -> None:
         }
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vllm_sail/model_executor/layers/fused_moe/prepare_finalize/deepep_ll.py",
+        "vllm_sail/model_executor/layers/fused_moe/experts/batched_deep_gemm_moe.py",
+        "vllm_sail/patch/enhancement/deepep.py",
+        "vllm_sail/patch/enhancement/residual/all2all_deepep_shrink.py",
+        "vllm_sail/patch/bugfix/dp_idle_mtp_dummy_batch.py",
+        "csrc/plugin/libtorch_stable/moe/ep_scatter_kernels.hg",
+    ],
+)
+def test_shared_ep_changes_wake_dp_ep_fast_sanity(path: str) -> None:
+    select = _load_select()
+    core = {
+        row["key"]
+        for row in select.build_recipe_matrix(
+            "", changed_files=["vllm_sail/platform.py"]
+        )["include"]
+    }
+    selected = {
+        row["key"]
+        for row in select.build_recipe_matrix("", changed_files=[path])["include"]
+    }
+    assert selected == core | {
+        "deepseek-v4-flash-dp-ep",
+        "deepseek-v4.1-flash-decode",
+        "glm-5.3-flash-dp-ep",
+        "minimax-m3-dp-ep",
+        "minimax-m3-mxfp4-dp-ep",
+        "minimax-m3.1-flash-decode",
+        "qwen3.8-flash-next-dp8-ep",
+    }
+
+
 def test_selector_cli_recipes_flags(tmp_path: Path) -> None:
     changed = tmp_path / "changed.txt"
     changed.write_text(
@@ -1385,6 +1425,12 @@ def test_selector_cli_recipes_flags(tmp_path: Path) -> None:
     )
     payload_all = json.loads(res_all.stdout.removeprefix("recipe_matrix="))
     assert len(payload_all["include"]) == 22
+
+    # During rollout, /ci run uses the default branch workflow with the PR selector.
+    legacy_argv = [sys.executable, str(SELECT), "--recipes", "", "fast_sanity"]
+    assert subprocess.check_output(legacy_argv, text=True) == res_all.stdout
+    core_output = subprocess.check_output([*legacy_argv, "--pr-default"], text=True)
+    assert len(json.loads(core_output.removeprefix("recipe_matrix="))["include"]) == 11
 
     res_bad = subprocess.run(
         [sys.executable, str(SELECT), "--recipes", "", "fast_sanity", "--unknown-flag"],
