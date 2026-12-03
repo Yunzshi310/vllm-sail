@@ -600,7 +600,9 @@ def test_model_sanity_policy_selects_eight_card_dp_ep_preset() -> None:
             assert json.loads(effective[key]) == json.loads(value)
         else:
             assert effective[key] == value
-    fast_default = ppu_e2e_select.build_recipe_matrix("", "fast_sanity")
+    fast_default = ppu_e2e_select.build_recipe_matrix(
+        "", "fast_sanity", pr_default=True
+    )
     assert slug not in {item["key"] for item in fast_default["include"]}
     fast_matrix = ppu_e2e_select.build_recipe_matrix(
         "", "fast_sanity", include_all=True
@@ -2981,7 +2983,9 @@ def test_qwen38_flash_next_tp4_and_dp_ep_match_legacy_contracts() -> None:
 
     fast_default_keys = {
         item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
     }
     assert "qwen3.8-flash-next" in fast_default_keys
     assert "qwen3.8-flash-next-dp8-ep" not in fast_default_keys
@@ -3325,7 +3329,9 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
     assert fast_by_key["glm-5.3-decode"]["preset"] == "decode"
     fast_default_keys = {
         item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
     }
     assert "glm-5.3" in fast_default_keys
     assert "glm-5.3-decode" not in fast_default_keys
@@ -3377,7 +3383,9 @@ def test_single_node_selector_skips_multinode_pd_and_810e_policies(
 
     default_selected_keys = {
         item["key"]
-        for item in ppu_e2e_select.build_recipe_matrix("", "fast_sanity")["include"]
+        for item in ppu_e2e_select.build_recipe_matrix(
+            "", "fast_sanity", pr_default=True
+        )["include"]
     }
     assert "glm-5.3" in default_selected_keys
     assert "glm-5.3-decode" not in default_selected_keys
