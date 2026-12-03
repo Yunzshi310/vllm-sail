@@ -36,11 +36,12 @@ CI_REUSE_PREFIXES = ("tests/upstream_reuse/", "tests/support/")
 SKIP_PPU_PREFIXES = ("docs/", ".github/ISSUE_TEMPLATE/", "LICENSES/", ".agents/")
 SKIP_PPU_FILES = set(
     ".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md "
-    ".gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md "
-    "LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md "
-    "benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml "
-    "tests/e2e/models/_golden/README.md tests/e2e/perf/baselines/README.md "
-    "tests/ppu/AUTHORING.md tests/ppu/README.md".split()
+    ".github/release.yml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS "
+    "CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md "
+    "benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md "
+    "codecov.yml tests/e2e/models/_golden/README.md tests/e2e/perf/baselines/README.md "
+    "tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py "
+    "vllm_sail/patch/README.md".split()
 )
 LOGIN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?"
 TITLE = re.compile(

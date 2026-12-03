@@ -49,6 +49,7 @@ NEUTRAL_COMPANION_FILES = frozenset(
         ".github/CODEOWNERS",
         ".github/SECURITY.md",
         ".github/pull_request_template.md",
+        ".github/release.yml",
         ".gitignore",
         ".pre-commit-config.yaml",
         "AGENTS.md",
@@ -65,6 +66,8 @@ NEUTRAL_COMPANION_FILES = frozenset(
         "tests/e2e/perf/baselines/README.md",
         "tests/ppu/AUTHORING.md",
         "tests/ppu/README.md",
+        "tools/render_env_docs.py",
+        "vllm_sail/patch/README.md",
     }
 )
 _DP_EP_FILES = frozenset(

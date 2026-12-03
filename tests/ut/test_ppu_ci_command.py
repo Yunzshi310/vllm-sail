@@ -1459,6 +1459,21 @@ def test_stdlib_only_python310_syntax_and_physical_line_budget():
     [
         [{"filename": "docs/guide.md", "status": "modified"}],
         [{"filename": "README.md", "status": "modified"}],
+        [
+            {"filename": ".github/release.yml", "status": "added"},
+            {
+                "filename": ".agents/skills/vllm-sail-release-notes/SKILL.md",
+                "status": "added",
+            },
+        ],
+        [{"filename": "vllm_sail/patch/README.md", "status": "modified"}],
+        [
+            {"filename": "tools/render_env_docs.py", "status": "modified"},
+            {
+                "filename": "docs/user_guide/environment_variables.md",
+                "status": "modified",
+            },
+        ],
         [{"filename": ".github/ISSUE_TEMPLATE/bug_report.yml", "status": "modified"}],
         [{"filename": ".github/CODEOWNERS", "status": "modified"}],
         [{"filename": "tests/ppu/AUTHORING.md", "status": "modified"}],
@@ -1511,6 +1526,11 @@ def test_validate_skips_ppu_for_non_executable_changes(files, github_output, cap
             {"filename": "vllm_sail/platform.py", "status": "modified"},
         ],
         [{"filename": ".github/workflows/ut.yaml", "status": "modified"}],
+        [{"filename": ".github/workflows/release.yaml", "status": "modified"}],
+        [
+            {"filename": "tools/render_env_docs.py", "status": "modified"},
+            {"filename": "vllm_sail/envs.py", "status": "modified"},
+        ],
         [{"filename": "tests/e2e/test_model.py", "status": "modified"}],
         [{"filename": "MANIFEST.in", "status": "modified"}],
         [{"filename": "requirements/ppu.txt", "status": "modified"}],

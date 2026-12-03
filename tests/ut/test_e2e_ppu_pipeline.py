@@ -1258,7 +1258,10 @@ def test_fast_sanity_pr_default_tiering_and_explicit_override() -> None:
             [
                 "./tests/ppu/policy/models/glm-5.3-decode.yaml",
                 "./.github/CODEOWNERS",
+                ".github/release.yml",
                 ".agents/skills/foo.md",
+                "tools/render_env_docs.py",
+                "vllm_sail/patch/README.md",
             ],
             ["glm-5.3-decode"],
         ),
