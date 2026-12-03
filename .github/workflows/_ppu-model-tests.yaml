@@ -232,7 +232,7 @@ jobs:
 
       - name: Run PPU E2E smoke on K8s PPU cluster
         id: cluster
-        uses: t-head/ci-infra/cluster-run@main
+        uses: t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b
         env:
           SAIL_K8S_SOURCE_REL: ${{ steps.runtime.outputs.source_rel }}
           SAIL_K8S_TRUSTED_REL: ${{ steps.runtime.outputs.trusted_rel }}
@@ -363,21 +363,42 @@ jobs:
               if in_w0_group and ts_re.match(ln):
                   failed_stream.append(ts_re.sub("", ln, count=1))
 
-          def _parse_stream(stream_lines):
-              parsed = []
+          marker_inline_re = re.compile(
+              rf"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) {NONCE}\b"
+          )
+
+          def _split_embedded_markers(lines):
+              out = []
+              for ln in lines:
+                  while ln:
+                      m = marker_inline_re.search(ln, 1)
+                      if not m:
+                          out.append(ln)
+                          break
+                      out.append(ln[:m.start()])
+                      ln = ln[m.start():]
+              return out
+
+          def _scan_stream(stream_lines):
+              valid = []
+              invalid = []
               plain = []
               in_bundle = False
               cur_meta = None
               cur_b64 = []
               expected_seq = 0
-              for line in stream_lines:
+
+              def _reset():
+                  return False, None, [], 0
+
+              for line in _split_embedded_markers(stream_lines):
                   m_err = err_re.match(line)
                   if m_err and m_err.group(1) == NONCE:
                       raise SystemExit(f"K8s artifact packer error: {m_err.group(2)}")
                   m_begin = begin_re.match(line)
                   if m_begin and m_begin.group(1) == NONCE:
                       if in_bundle:
-                          raise SystemExit("Nested or truncated K8s artifact bundle")
+                          invalid.append("Interrupted K8s artifact bundle before replay")
                       in_bundle = True
                       cur_meta = (m_begin.group(2), int(m_begin.group(3)))
                       cur_b64 = []
@@ -388,32 +409,61 @@ jobs:
                       if m_chunk and m_chunk.group(1) == NONCE:
                           seq = int(m_chunk.group(2))
                           if seq != expected_seq:
-                              raise SystemExit("Out-of-order or missing K8s artifact chunk")
+                              invalid.append("Out-of-order or missing K8s artifact chunk")
+                              in_bundle, cur_meta, cur_b64, expected_seq = _reset()
+                              continue
                           cur_b64.append(m_chunk.group(3))
                           expected_seq += 1
                           continue
                       m_end = end_re.match(line)
                       if m_end and m_end.group(1) == NONCE:
-                          if expected_seq != int(m_end.group(2)):
-                              raise SystemExit("K8s artifact bundle chunk count mismatch")
-                          parsed.append((cur_meta[0], cur_meta[1], "".join(cur_b64)))
-                          in_bundle = False
-                          cur_meta = None
-                          cur_b64 = []
-                          expected_seq = 0
+                          declared_sha, declared_bytes = cur_meta
+                          declared_chunks = int(m_end.group(2))
+                          b64_payload = "".join(cur_b64)
+                          got_seq = expected_seq
+                          in_bundle, cur_meta, cur_b64, expected_seq = _reset()
+                          if got_seq != declared_chunks:
+                              invalid.append("K8s artifact bundle chunk count mismatch")
+                              continue
+                          if declared_bytes > 32 * 1024 * 1024:
+                              invalid.append("Artifact bundle exceeds 32 MiB size limit")
+                              continue
+                          try:
+                              candidate_tar = base64.b64decode(b64_payload, validate=True)
+                          except Exception:
+                              invalid.append("Corrupt base64 in K8s artifact bundle")
+                              continue
+                          if len(candidate_tar) != declared_bytes:
+                              invalid.append("Artifact bundle byte length mismatch")
+                              continue
+                          if hashlib.sha256(candidate_tar).hexdigest() != declared_sha:
+                              invalid.append("Artifact bundle SHA-256 mismatch")
+                              continue
+                          valid.append((declared_sha, candidate_tar))
                           continue
                       plain.append(line)
                       continue
                   plain.append(line)
               if in_bundle:
-                  raise SystemExit("Truncated K8s artifact bundle in monitor.log")
-              return parsed, plain
+                  invalid.append("Truncated K8s artifact bundle in monitor.log")
+              return valid, invalid, plain
 
-          bundles, plain_lines = _parse_stream(worker_stream)
-          if not bundles and failed_stream:
-              fb_bundles, fb_plain = _parse_stream(failed_stream)
-              if fb_bundles or not worker_stream:
-                  bundles, plain_lines = fb_bundles, fb_plain
+          w_valid, w_invalid, w_plain = _scan_stream(worker_stream)
+          f_valid, f_invalid, f_plain = (
+              _scan_stream(failed_stream) if failed_stream else ([], [], [])
+          )
+          all_valid = w_valid + f_valid
+          plain_lines = w_plain if (w_valid or (worker_stream and not f_valid)) else f_plain
+
+          raw_tar = None
+          if all_valid:
+              if len({sha for sha, _ in all_valid}) > 1:
+                  raise SystemExit("Conflicting K8s artifact bundles for nonce")
+              raw_tar = (w_valid[-1] if w_valid else f_valid[-1])[1]
+          elif w_invalid or f_invalid:
+              raise SystemExit((w_invalid + f_invalid)[-1])
+          elif WORKER_OUTCOME == "success":
+              raise SystemExit("Missing K8s artifact bundle for successful worker")
 
           for child in list(art_path.iterdir()):
               if child.is_symlink() or not child.is_dir():
@@ -441,18 +491,7 @@ jobs:
                       handle.write(data)
 
               extracted = {}
-              if bundles:
-                  declared_sha, declared_bytes, b64_payload = bundles[0]
-                  if declared_bytes > 32 * 1024 * 1024:
-                      raise SystemExit("Artifact bundle exceeds 32 MiB size limit")
-                  try:
-                      raw_tar = base64.b64decode(b64_payload, validate=True)
-                  except Exception as exc:
-                      raise SystemExit("Corrupt base64 in K8s artifact bundle") from exc
-                  if len(raw_tar) != declared_bytes:
-                      raise SystemExit("Artifact bundle byte length mismatch")
-                  if hashlib.sha256(raw_tar).hexdigest() != declared_sha:
-                      raise SystemExit("Artifact bundle SHA-256 mismatch")
+              if raw_tar is not None:
 
                   total_extracted = 0
                   try:

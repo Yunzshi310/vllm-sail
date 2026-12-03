@@ -27,6 +27,9 @@ BUILD_IMAGE = (
     "download.t-head.cn/docker_release/pytorch@sha256:"
     "a33a67832f7ec442c481421e94255518dd67e464406f8e610c15d2b594b21f80"
 )
+EXPECTED_CLUSTER_RUN_USES = (
+    "t-head/ci-infra/cluster-run@3661b2f715e378431ea06f2124fb0e78b4c1c20b"
+)
 
 
 def workflow(name):
@@ -1163,7 +1166,7 @@ def test_pr_wheel_verification_runs_inside_the_runtime_container():
         runtime = next(
             step
             for step in job["steps"]
-            if step.get("uses") == "t-head/ci-infra/cluster-run@main"
+            if step.get("uses") == EXPECTED_CLUSTER_RUN_USES
         )
         assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
         assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == source
@@ -2983,7 +2986,7 @@ def test_recipe_retention_and_publication(
         }
 
     if leaf_name == "_ppu-recipe-fast-sanity.yaml":
-        assert runtime["uses"] == "t-head/ci-infra/cluster-run@main"
+        assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
         assert runtime["with"]["namespace"] == "ppu-sched"
         assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
         assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
@@ -3431,14 +3434,10 @@ def test_runtime_workflows_use_the_checked_in_docker_wrapper():
     pin = workflow("_ppu-pin-ut.yaml")["jobs"]["pin-unit-tests"]
     model = workflow("_ppu-model-tests.yaml")["jobs"]["e2e"]
     pin_step = next(
-        step
-        for step in pin["steps"]
-        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
+        step for step in pin["steps"] if step.get("uses") == EXPECTED_CLUSTER_RUN_USES
     )
     model_step = next(
-        step
-        for step in model["steps"]
-        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
+        step for step in model["steps"] if step.get("uses") == EXPECTED_CLUSTER_RUN_USES
     )
     assert 'ppu_k8s_pod_entrypoint.sh" pin-ut' in pin_step["with"]["command"]
     assert pin_step["env"]["PPU_CI_DEVICE_COUNT"] == "1"
@@ -3509,9 +3508,7 @@ def test_ut_and_reuse_leaves_prepare_verified_upstream_source(name, job_id, mode
     assert verify["env"]["UPSTREAM_DIR"] == "${{ steps.runtime.outputs.upstream }}"
     assert 'rev-parse HEAD)" = "$EXPECTED_SHA"' in verify["run"]
     runtime = next(
-        step
-        for step in job["steps"]
-        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
+        step for step in job["steps"] if step.get("uses") == EXPECTED_CLUSTER_RUN_USES
     )
     assert (
         runtime["env"]["SAIL_K8S_UPSTREAM_REL"]
@@ -3563,7 +3560,7 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     assert verify["env"]["EXPECTED_SHA"] == upstream["with"]["ref"]
     assert "rev-parse HEAD" in verify["run"]
     runtime = next(
-        s for s in job["steps"] if s.get("uses") == "t-head/ci-infra/cluster-run@main"
+        s for s in job["steps"] if s.get("uses") == EXPECTED_CLUSTER_RUN_USES
     )
     assert runtime["with"]["namespace"] == "ppu-sched"
     assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
@@ -5238,7 +5235,7 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert '-C "$TRUSTED_DIR"' in trusted_verify["run"]
 
         cluster_step = next(
-            s for s in steps if s.get("uses") == "t-head/ci-infra/cluster-run@main"
+            s for s in steps if s.get("uses") == EXPECTED_CLUSTER_RUN_USES
         )
         assert cluster_step["id"] == cluster_step_id
         assert (
@@ -5534,6 +5531,54 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     assert res_fb.returncode == 0, res_fb.stderr
     for rel_name, content in valid_files.items():
         assert (art_fb / rel_name).read_bytes() == content
+
+    # 11. Live log reconnects (partial live follow + full replay, midline replay, and interrupted live + failed snapshot) recover valid artifacts.
+    reconnected_live = [
+        "[worker-0] boot",
+        inter_lines[0],
+        inter_lines[1],
+        "[worker-0] boot",
+        *inter_lines,
+    ]
+    res_rec, art_rec = _run_case("reconnected_live_follow", reconnected_live, "success")
+    assert res_rec.returncode == 0, res_rec.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_rec / rel_name).read_bytes() == content
+
+    reconnected_midline = [
+        inter_lines[0],
+        inter_lines[1][:-10] + inter_lines[0][len("[worker-0] ") :],
+        *inter_lines[1:],
+    ]
+    res_mid, art_mid = _run_case("reconnected_midline", reconnected_midline, "success")
+    assert res_mid.returncode == 0, res_mid.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_mid / rel_name).read_bytes() == content
+
+    interrupted_live_plus_snap = [
+        *inter_lines[:2],
+        "::group::Failed worker log: job-1-worker-0",
+        *[
+            "2026-12-03T14:30:01.000000000Z " + line[len("[worker-0] ") :]
+            for line in inter_lines
+        ],
+        "::endgroup::",
+    ]
+    res_isnap, art_isnap = _run_case(
+        "interrupted_live_plus_complete_snapshot", interrupted_live_plus_snap, "failure"
+    )
+    assert res_isnap.returncode == 0, res_isnap.stderr
+    for rel_name, content in valid_files.items():
+        assert (art_isnap / rel_name).read_bytes() == content
+
+    # 12. Conflicting valid bundles for the same nonce fail closed.
+    alt_files = {k: v + b"-alt" for k, v in valid_files.items()}
+    _, alt_lines = _encode_tar(alt_files)
+    res_conflict, art_conflict = _run_case(
+        "conflicting_bundles", [*inter_lines, *alt_lines], "success"
+    )
+    assert res_conflict.returncode != 0
+    assert not any(art_conflict.rglob("*"))
 
 
 def test_k8s_pin_ut_large_junit_xml_round_trips_with_interleaved_monitor_status(

@@ -914,11 +914,14 @@ def test_model_workflow_is_call_only_and_uses_docker_runner() -> None:
     e2e = workflow["jobs"]["e2e"]
     assert e2e["runs-on"] == "sail-cluster"
     assert e2e["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    import re
+
     cluster = next(
         step
         for step in e2e["steps"]
-        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
+        if step.get("uses", "").startswith("t-head/ci-infra/cluster-run@")
     )
+    assert re.fullmatch(r"t-head/ci-infra/cluster-run@[0-9a-f]{40}", cluster["uses"])
     assert cluster["with"]["namespace"] == "ppu-sched"
     assert cluster["with"]["node_selector"] == "board-type=ZW-M890P"
     assert cluster["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
