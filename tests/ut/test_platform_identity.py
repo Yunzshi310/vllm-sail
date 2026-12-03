@@ -138,13 +138,16 @@ def test_ppu_identity_exists_before_general_patches(platform_classes, monkeypatc
 @pytest.mark.parametrize(
     ("use_cumem", "requested", "expected"),
     [
+        (False, None, False),
         (False, True, True),
-        (False, None, None),
+        (False, False, False),
         (True, None, False),
         (True, False, False),
     ],
 )
-def test_cumem_owns_the_kv_cache(platform_classes, use_cumem, requested, expected):
+def test_ppu_extensible_kv_cache_config(
+    platform_classes, use_cumem, requested, expected
+):
     platform, _ = platform_classes
     config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(enable_cumem_allocator=use_cumem),

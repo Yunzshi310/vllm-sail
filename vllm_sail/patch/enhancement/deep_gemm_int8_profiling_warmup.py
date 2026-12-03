@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Charge the int8 grouped DeepGEMM warmup peak to the profile-run budget.
 
-Zhenwu keeps the estimate-based KV cache sizing (see
-``patch/enhancement/extensible_kv_cache.py``), so ``profile_run`` alone decides
-the KV budget and everything warmed up after ``initialize_from_config`` must
+Zhenwu defaults to estimate-based KV cache sizing in
+``PPUPlatform.check_and_update_config``. With this default, ``profile_run`` alone
+decides the KV budget and everything warmed up after ``initialize_from_config`` must
 fit in the slack it leaves. The int8 grouped DeepGEMM warmup
 (``deepgemm_grouped_int8_gemm_nt_contiguous_warmup``) runs inside the post-KV
 umbrella ``deep_gemm_warmup`` and allocates, per rank, an output tensor of
@@ -115,8 +115,8 @@ def install() -> None:
             "GROUPED_INT8_GEMM_NT_CONTIGUOUS_WARMUP_CACHE and stays a no-op."
         ),
         remove_when=(
-            "Zhenwu enables the extensible KV cache (the driver VMM path is "
-            "validated and patch/enhancement/extensible_kv_cache.py is gone), "
+            "Zhenwu defaults to the extensible KV cache after validating the "
+            "driver VMM path, "
             "so post-profile warmup peaks are reserved through "
             "peak_activation_memory instead of the profile-run budget."
         ),

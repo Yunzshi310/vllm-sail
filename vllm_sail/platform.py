@@ -168,14 +168,18 @@ class PPUPlatform(NvmlCudaPlatform):
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
         model_config = vllm_config.model_config
-        if model_config is not None and model_config.enable_cumem_allocator:
-            cache_config = vllm_config.cache_config
-            if cache_config.enable_extensible_kv_cache is True:
-                raise ValueError(
-                    "Extensible KV cache bypasses the native HGGC cuMem pool. "
-                    "Disable it when using the cuMem allocator on PPU."
-                )
-            # vLLM resolves the automatic default after this platform hook.
+        cache_config = vllm_config.cache_config
+        if (
+            model_config is not None
+            and model_config.enable_cumem_allocator
+            and cache_config.enable_extensible_kv_cache is True
+        ):
+            raise ValueError(
+                "Extensible KV cache bypasses the native HGGC cuMem pool. "
+                "Disable it when using the cuMem allocator on PPU."
+            )
+        # Keep the v0.34 PPU default before vLLM resolves the automatic setting.
+        if cache_config.enable_extensible_kv_cache is None:
             cache_config.enable_extensible_kv_cache = False
         super().check_and_update_config(vllm_config)
 
