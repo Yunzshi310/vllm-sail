@@ -92,9 +92,8 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: 8-ppu-m890p
-    # A cold pull of the full runtime may exceed the Preview budget.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 10 || 25 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     env:
       GIT_CONFIG_NOSYSTEM: "1"
     outputs:
@@ -146,15 +145,14 @@ jobs:
           test "$(git -c safe.directory="$TRUSTED_DIR" -C "$TRUSTED_DIR" rev-parse HEAD)" = "$EXPECTED_SHA"
           python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --github-env "$GITHUB_ENV"
 
-      - name: Resolve the CUDA-compatible PPU runtime
+      - name: Validate trusted PPU runtime image config
         id: image
         env:
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
-          PPU_CI_RUNTIME_VERSION: ${{ inputs.runtime_version }}
         run: |
-          image_id="$(bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh")"
-          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
-          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+          runtime_image="$(python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image)"
+          test -n "$runtime_image"
+          printf 'runtime_image=%s\n' "$runtime_image" >> "$GITHUB_OUTPUT"
 
       # Release branches cut before the M890 reuse lane do not ship its entry
       # script, so their PRs skip the lane instead of failing on an unknown mode.
@@ -201,14 +199,12 @@ jobs:
         env:
           SOURCE_DIR: ${{ steps.workspace.outputs.source }}
           TRUSTED_DIR: ${{ steps.workspace.outputs.trusted }}
-          IMAGE_ID: ${{ steps.image.outputs.image_id }}
           RUN_ALL_TESTS: ${{ inputs.run_all_tests || contains(github.event.pull_request.labels.*.name, 'ready-run-all-tests') }}
           CHANGED_FILES_JSON: ${{ inputs.changed_files || '' }}
         run: |
           source_dir="$(realpath "${SOURCE_DIR}")"
           selector_path="${source_dir}/scripts/ci/ppu_e2e_select.py"
           trusted_select="${TRUSTED_DIR:+${TRUSTED_DIR}/scripts/ci/ppu_e2e_select.py}"
-          extra_mounts=()
           extra_args=()
           changed_file=""
           allow_empty=false
@@ -244,22 +240,13 @@ jobs:
           PY
           )"
             if [[ -f "$selector_path" ]] && grep -Fq -- '--changed-files-file' "$selector_path"; then
-              chmod 0644 "$changed_file"
-              extra_mounts+=(--mount "type=bind,source=${changed_file},target=/changed_files.txt,readonly")
-              extra_args+=(--changed-files-file /changed_files.txt)
+              extra_args+=(--changed-files-file "${changed_file}")
             fi
           elif [[ -f "$selector_path" ]] && grep -Fq -- '--pr-default' "$selector_path"; then
             extra_args+=(--pr-default)
           fi
-          matrix_line="$(docker run --rm --runtime=runc --network=none --read-only \
-            --cap-drop=ALL --security-opt=no-new-privileges \
-            --env NVIDIA_VISIBLE_DEVICES=void \
-            --env PYTHONDONTWRITEBYTECODE=1 \
-            --mount "type=bind,source=${source_dir},target=/source,readonly" \
-            ${extra_mounts[@]+"${extra_mounts[@]}"} \
-            --workdir /source \
-            --entrypoint python3 "${IMAGE_ID}" \
-            -I -B /source/scripts/ci/ppu_e2e_select.py --recipes "" fast_sanity ${extra_args[@]+"${extra_args[@]}"})"
+          python3 -s -c 'import yaml' >/dev/null 2>&1 || python3 -m pip install --quiet --no-cache-dir PyYAML
+          matrix_line="$(PYTHONDONTWRITEBYTECODE=1 python3 -s -B "${selector_path}" --recipes "" fast_sanity ${extra_args[@]+"${extra_args[@]}"})"
           if [[ "$matrix_line" == *$'\n'* || ! "$matrix_line" =~ ^recipe_matrix=\{\"include\":\[.*\]\}$ ]]; then
             echo "Invalid recipe_matrix output from selector" >&2
             exit 1
@@ -442,7 +429,7 @@ jobs:
       github.event.label.name == 'ci-preview')) &&
       !github.event.pull_request.draft &&
       contains(github.event.pull_request.labels.*.name, 'ci-preview'))) }}
-    runs-on: ${{ inputs.skip_ppu && 'ubuntu-latest' || '8-ppu-m890p' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every PPU stage to succeed
@@ -454,7 +441,7 @@ jobs:
           EXISTING_BUILD_RUN_ID: ${{ inputs.existing_build_run_id || '' }}
           WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || '' }}
         run: |
-          python - <<'PYTHON'
+          python3 - <<'PYTHON'
           import json
           import os
 

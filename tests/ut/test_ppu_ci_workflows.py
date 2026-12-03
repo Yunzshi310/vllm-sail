@@ -85,13 +85,17 @@ def test_ppu_jobs_use_hosted_build_and_self_hosted_runtime_runners():
         workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"]
         == "ubuntu-latest"
     )
+    assert (
+        workflow("_ppu-ops-tests.yaml")["jobs"]["ops-tests"]["runs-on"] == "8-ppu-m890p"
+    )
     for filename, job_id in (
         ("_ppu-pin-ut.yaml", "pin-unit-tests"),
         ("_ppu-model-tests.yaml", "e2e"),
-        ("_ppu-ops-tests.yaml", "ops-tests"),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
     ):
-        assert workflow(filename)["jobs"][job_id]["runs-on"] == "8-ppu-m890p"
+        job = workflow(filename)["jobs"][job_id]
+        assert job["runs-on"] == "sail-cluster"
+        assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
 
 
 def test_controller_filters_comments_serializes_all_commands_and_reports_failure():
@@ -433,10 +437,8 @@ def test_pr_pipeline_structure():
         "gate",
     }
     runtime = jobs["runtime-image"]
-    assert runtime["runs-on"] == "8-ppu-m890p"
-    assert runtime["timeout-minutes"] == (
-        "${{ github.event_name == 'pull_request' && 10 || 25 }}"
-    )
+    assert runtime["runs-on"] == "ubuntu-latest"
+    assert runtime["timeout-minutes"] == 10
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
         "upstream_reuse": "${{ steps.reuse.outputs.supported }}",
@@ -448,9 +450,9 @@ def test_pr_pipeline_structure():
     resolve = next(
         step
         for step in runtime["steps"]
-        if step.get("name") == "Resolve the CUDA-compatible PPU runtime"
+        if step.get("name") == "Validate trusted PPU runtime image config"
     )
-    assert "ppu_runtime_image.sh" in resolve["run"]
+    assert "ppu_ci_images.py" in resolve["run"]
     assert "PPU_CI_RUNTIME_IMAGE" not in resolve.get("env", {})
     build = jobs["build"]
     assert "ci-preview" in build["if"]
@@ -473,10 +475,7 @@ def test_pr_pipeline_structure():
     ]
     assert "always()" in jobs["gate"]["if"]
     assert "ci-preview" in jobs["gate"]["if"]
-    assert (
-        jobs["gate"]["runs-on"]
-        == "${{ inputs.skip_ppu && 'ubuntu-latest' || '8-ppu-m890p' }}"
-    )
+    assert jobs["gate"]["runs-on"] == "ubuntu-latest"
     gate = jobs["gate"]["steps"][0]
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
@@ -540,7 +539,7 @@ def test_docs_only_call_uses_hosted_gate_without_ppu_jobs():
         assert not expression(jobs[job_id]["if"], context)
     assert expression(jobs["gate"]["if"], context)
     gate = jobs["gate"]["steps"][0]["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     result = subprocess.run(
         ["bash", "-e", "-c", gate],
@@ -594,7 +593,7 @@ def test_skip_device_tests_guards_the_device_lanes():
 def test_gate_honours_skip_device_tests(skip_device_tests, returncode):
     step = workflow("ppu-build-and-test.yaml")["jobs"]["gate"]["steps"][0]
     script = step["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     env = {
         **os.environ,
@@ -1153,9 +1152,9 @@ def test_debug_targets_select_requested_consumers(target, expected):
 
 def test_pr_wheel_verification_runs_inside_the_runtime_container():
     source = "${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}"
-    for workflow_name, job_id in (
-        ("_ppu-pin-ut.yaml", "pin-unit-tests"),
-        ("_ppu-model-tests.yaml", "e2e"),
+    for workflow_name, job_id, mode in (
+        ("_ppu-pin-ut.yaml", "pin-unit-tests", "pin-ut"),
+        ("_ppu-model-tests.yaml", "e2e", "model-test"),
     ):
         job = workflow(workflow_name)["jobs"][job_id]
         assert not any(
@@ -1164,10 +1163,14 @@ def test_pr_wheel_verification_runs_inside_the_runtime_container():
         runtime = next(
             step
             for step in job["steps"]
-            if "ppu_runtime_container.sh" in step.get("run", "")
+            if step.get("uses") == "t-head/ci-infra/cluster-run@main"
         )
         assert runtime["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
         assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == source
+        assert runtime["with"]["namespace"] == "ppu-sched"
+        assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
+        assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+        assert f'ppu_k8s_pod_entrypoint.sh" {mode}' in runtime["with"]["command"]
 
     pin_script = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     model_script = (ROOT / "scripts/ci/ppu_e2e_smoke.sh").read_text()
@@ -1473,7 +1476,7 @@ def test_gate_executes_fail_closed_truth_table(
         )
     )
     monkeypatch.setenv("JOB_RESULTS", json.dumps(results))
-    script = step["run"].removeprefix("python - <<'PYTHON'\n").removesuffix("PYTHON\n")
+    script = step["run"].removeprefix("python3 - <<'PYTHON'\n").removesuffix("PYTHON\n")
     try:
         exec(compile(script, "ppu-ci-gate", "exec"), {})
         passed = True
@@ -1749,7 +1752,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
         == "${{ !inputs.skip_wheel_build && github.run_id || '' }}"
     )
     gate = build_jobs["gate"]["steps"][0]["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     results = {key: {"result": "success"} for key in build_jobs["gate"]["needs"]}
     env = {
@@ -2537,14 +2540,14 @@ def test_accuracy_nightly_hardening_target_trust_digest_pin_and_cron_concurrency
     resolve_step = next(
         s
         for s in runtime_steps
-        if s.get("name") == "Resolve the CUDA-compatible PPU runtime"
+        if s.get("name") == "Validate trusted PPU runtime image config"
     )
     assert resolve_step["env"] == {
         "TRUSTED_DIR": "${{ steps.workspace.outputs.trusted }}",
-        "PPU_CI_RUNTIME_VERSION": "${{ inputs.runtime_version }}",
     }
     assert (
-        'bash "${TRUSTED_DIR}/scripts/ci/ppu_runtime_image.sh"' in resolve_step["run"]
+        'python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_ci_images.py" --print-runtime-image'
+        in resolve_step["run"]
     )
     assert "SOURCE_DIR" not in resolve_step["run"]
 
@@ -2915,14 +2918,6 @@ def test_recipe_retention_and_publication(
         & runtime["env"].keys()
     )
 
-    launcher_path = tmp_path / "scripts/ci/ppu_runtime_container.sh"
-    launcher_path.parent.mkdir(parents=True)
-    launcher_path.write_text(
-        'echo "synthetic-private-stdout"\necho "synthetic-private-stderr" >&2\n'
-        'mkdir "$PPU_CI_ARTIFACT_DIR/results"\n'
-        'printf "%s\\n" "$FAKE_PRIVATE_SUMMARY" > "$PPU_CI_ARTIFACT_DIR/results/summary.json"\n'
-        f"exit {exit_code}\n"
-    )
     private_dir, public_dir = tmp_path / "private", tmp_path / "public"
     private_dir.mkdir()
     public_dir.mkdir()
@@ -2986,19 +2981,76 @@ def test_recipe_retention_and_publication(
             "bench_s": -1,
             "private": str(retention_root),
         }
-    launch_result = subprocess.run(
-        ["bash", "-e", "-c", runtime["run"]],
-        env={
-            **os.environ,
-            "PPU_CI_SOURCE_DIR": str(tmp_path),
-            "PPU_CI_ARTIFACT_DIR": str(private_dir),
-            "FAKE_PRIVATE_SUMMARY": json.dumps(private_summary),
-        },
-        capture_output=True,
-        text=True,
-    )
-    assert launch_result.returncode == exit_code
-    assert not launch_result.stdout and not launch_result.stderr
+
+    if leaf_name == "_ppu-recipe-fast-sanity.yaml":
+        assert runtime["uses"] == "t-head/ci-infra/cluster-run@main"
+        assert runtime["with"]["namespace"] == "ppu-sched"
+        assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
+        assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+        collect = next(
+            step
+            for step in steps
+            if step.get("name") == "Collect K8s pod artifacts and clean NAS exchange"
+        )
+        assert steps.index(runtime) < steps.index(collect) < steps.index(retain)
+        import tarfile
+
+        exchange_dir = tmp_path / "exchange"
+        exchange_dir.mkdir()
+        stage_dir = tmp_path / "stage_pack"
+        (stage_dir / "results").mkdir(parents=True)
+        (stage_dir / "results" / "summary.json").write_text(
+            json.dumps(private_summary) + "\n", encoding="utf-8"
+        )
+        with tarfile.open(exchange_dir / "artifacts.tar.gz", "w:gz") as tf:
+            tf.add(stage_dir / "results", arcname="results")
+        k8s_log_dir = tmp_path / "k8s_logs"
+        (k8s_log_dir / "_setup").mkdir(parents=True)
+        (k8s_log_dir / "job-1").mkdir(parents=True)
+        (k8s_log_dir / "_setup" / "setup-101-2.log").write_text(
+            "synthetic-private-stdout\n", encoding="utf-8"
+        )
+        (k8s_log_dir / "job-1" / "stage.log").write_text(
+            "synthetic-private-stderr\n", encoding="utf-8"
+        )
+        (k8s_log_dir / "job-1" / "monitor.log").write_text(
+            f"{retention_root}\n", encoding="utf-8"
+        )
+        collect_result = subprocess.run(
+            ["bash", "-e", "-c", collect["run"]],
+            env={
+                **os.environ,
+                "ART_EXCHANGE_DIR": str(exchange_dir),
+                "PPU_CI_ARTIFACT_DIR": str(private_dir),
+                "LOG_DIR": str(k8s_log_dir),
+                "JOB_NAME": "job-1",
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert collect_result.returncode == 0, collect_result.stderr
+    else:
+        launcher_path = tmp_path / "scripts/ci/ppu_runtime_container.sh"
+        launcher_path.parent.mkdir(parents=True)
+        launcher_path.write_text(
+            'echo "synthetic-private-stdout"\necho "synthetic-private-stderr" >&2\n'
+            'mkdir "$PPU_CI_ARTIFACT_DIR/results"\n'
+            'printf "%s\\n" "$FAKE_PRIVATE_SUMMARY" > "$PPU_CI_ARTIFACT_DIR/results/summary.json"\n'
+            f"exit {exit_code}\n"
+        )
+        launch_result = subprocess.run(
+            ["bash", "-e", "-c", runtime["run"]],
+            env={
+                **os.environ,
+                "PPU_CI_SOURCE_DIR": str(tmp_path),
+                "PPU_CI_ARTIFACT_DIR": str(private_dir),
+                "FAKE_PRIVATE_SUMMARY": json.dumps(private_summary),
+            },
+            capture_output=True,
+            text=True,
+        )
+        assert launch_result.returncode == exit_code
+        assert not launch_result.stdout and not launch_result.stderr
     assert (private_dir / "launcher.log").read_text().splitlines() == [
         "synthetic-private-stdout",
         "synthetic-private-stderr",
@@ -3354,32 +3406,30 @@ def test_runtime_workflows_use_the_checked_in_docker_wrapper():
     pin_step = next(
         step
         for step in pin["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
+        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
     )
     model_step = next(
         step
         for step in model["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
+        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
     )
-    assert (
-        pin_step["run"]
-        == 'bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" pin-ut'
-    )
+    assert 'ppu_k8s_pod_entrypoint.sh" pin-ut' in pin_step["with"]["command"]
     assert pin_step["env"]["PPU_CI_DEVICE_COUNT"] == "1"
     assert "PPU_RUNTIME_IMAGE" not in pin_step["env"]
     assert pin_step["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-    assert (
-        model_step["run"]
-        == 'bash "${PPU_CI_SOURCE_DIR}/scripts/ci/ppu_runtime_container.sh" model-test'
-    )
+    assert 'ppu_k8s_pod_entrypoint.sh" model-test' in model_step["with"]["command"]
     assert model_step["env"]["PPU_CI_DEVICE_COUNT"] == "${{ matrix.model.ppu_count }}"
     # Smoke cases keep their parallelism inside one process, so the tensor
     # parallel size is the card count they asked for.
     assert model_step["env"]["TP_SIZE"] == "${{ matrix.model.ppu_count }}"
     assert model_step["env"]["PPU_CI_REQUIRE_PR_ARTIFACT"] == "${{ inputs.pr_mode }}"
-    assert pin_step["env"]["PPU_CI_SOURCE_DIR"] == "${{ steps.runtime.outputs.source }}"
     assert (
-        model_step["env"]["PPU_CI_SOURCE_DIR"] == "${{ steps.runtime.outputs.source }}"
+        pin_step["env"]["SAIL_K8S_SOURCE_REL"]
+        == "${{ steps.runtime.outputs.source_rel }}"
+    )
+    assert (
+        model_step["env"]["SAIL_K8S_SOURCE_REL"]
+        == "${{ steps.runtime.outputs.source_rel }}"
     )
     assert model_step["env"]["MODEL_ID"] == "${{ matrix.model.model_id }}"
     assert "MODEL_PATH" not in model_step["env"]
@@ -3420,7 +3470,7 @@ def test_runtime_workflows_use_the_checked_in_docker_wrapper():
 )
 def test_ut_and_reuse_leaves_prepare_verified_upstream_source(name, job_id, mode):
     job = workflow(name)["jobs"][job_id]
-    source = checkouts(job)[1]
+    source = checkouts(job)[2]
     assert source["with"] == {
         "repository": "vllm-project/vllm",
         "ref": "${{ steps.upstream.outputs.ref }}",
@@ -3434,12 +3484,13 @@ def test_ut_and_reuse_leaves_prepare_verified_upstream_source(name, job_id, mode
     runtime = next(
         step
         for step in job["steps"]
-        if "ppu_runtime_container.sh" in step.get("run", "")
+        if step.get("uses") == "t-head/ci-infra/cluster-run@main"
     )
     assert (
-        runtime["env"]["PPU_CI_UPSTREAM_DIR"] == "${{ steps.runtime.outputs.upstream }}"
+        runtime["env"]["SAIL_K8S_UPSTREAM_REL"]
+        == "${{ steps.runtime.outputs.upstream_rel }}"
     )
-    assert runtime["run"].endswith(f'" {mode}')
+    assert f'ppu_k8s_pod_entrypoint.sh" {mode}' in runtime["with"]["command"]
 
 
 def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
@@ -3453,6 +3504,7 @@ def test_upstream_reuse_only_runs_in_the_authorized_pipeline():
         for name, text in texts.items()
         if "tests/upstream_reuse" in text
         or 'ppu_runtime_container.sh" upstream-reuse' in text
+        or 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in text
     }
     assert runners == {"_ppu-upstream-reuse.yaml"}
 
@@ -3468,10 +3520,12 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     }
     assert set(config["jobs"]) == {"upstream-reuse"}
     job = config["jobs"]["upstream-reuse"]
-    assert "container" not in job and "strategy" not in job
-    assert job["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert job["runs-on"] == "sail-cluster"
+    assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert "strategy" not in job
+    assert "GIT_CONFIG_GLOBAL" not in job["steps"][0]["run"]
     assert "mktemp" in job["steps"][0]["run"]
-    upstream = checkouts(job)[1]
+    upstream = checkouts(job)[2]
     assert upstream["with"] == {
         "repository": "vllm-project/vllm",
         "ref": "${{ steps.upstream.outputs.ref }}",
@@ -3482,16 +3536,16 @@ def test_upstream_reuse_leaf_uses_exact_pin_and_dual_source_identity():
     assert verify["env"]["EXPECTED_SHA"] == upstream["with"]["ref"]
     assert "rev-parse HEAD" in verify["run"]
     runtime = next(
-        s for s in job["steps"] if "ppu_runtime_container.sh" in s.get("run", "")
+        s for s in job["steps"] if s.get("uses") == "t-head/ci-infra/cluster-run@main"
     )
-    assert runtime["run"].endswith('" upstream-reuse')
-    assert runtime["env"]["HF_HOME"] == "/nas_aisw/datasets/hf_cache"
-    assert runtime["env"]["PPU_CI_REUSE_CHECKPOINT_ROOT"] == (
-        "/nas_aisw/datasets/checkpoints/LLM"
-    )
+    assert runtime["with"]["namespace"] == "ppu-sched"
+    assert runtime["with"]["node_selector"] == "board-type=ZW-M890P"
+    assert runtime["with"]["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+    assert 'ppu_k8s_pod_entrypoint.sh" upstream-reuse' in runtime["with"]["command"]
     assert runtime["env"]["PPU_CI_DEVICE_COUNT"] == "1"
     assert (
-        runtime["env"]["PPU_CI_UPSTREAM_DIR"] == "${{ steps.runtime.outputs.upstream }}"
+        runtime["env"]["SAIL_K8S_UPSTREAM_REL"]
+        == "${{ steps.runtime.outputs.upstream_rel }}"
     )
     assert runtime["env"]["PPU_CI_SOURCE_SHA"] == EXPECTED_SHA
     assert runtime["env"]["PPU_CI_WHEEL_SOURCE_SHA"] == (
@@ -4128,18 +4182,18 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     src_dir = tmp_path / "src"
-    src_dir.mkdir()
-    args_file = tmp_path / "docker-args.json"
-    docker = bin_dir / "docker"
-    docker.write_text(
-        f"#!{sys.executable}\n"
+    (src_dir / "scripts/ci").mkdir(parents=True)
+    args_file = tmp_path / "selector-args.json"
+    (src_dir / "scripts/ci/ppu_e2e_select.py").write_text(
         "import json, os, sys\n"
         f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        "sys.stdout.write(os.environ['FAKE_DOCKER_OUT'])\n"
+        "sys.stdout.write(os.environ['FAKE_SELECTOR_OUT'])\n",
+        encoding="utf-8",
     )
-    docker.chmod(0o755)
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    py_shim.chmod(0o755)
 
-    image_id = "sha256:" + "a" * 64
     output = tmp_path / "github-output"
     valid = 'recipe_matrix={"include":[{"key":"glm-5.3"}]}\n'
     res = subprocess.run(
@@ -4148,9 +4202,8 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
-            "IMAGE_ID": image_id,
             "GITHUB_OUTPUT": str(output),
-            "FAKE_DOCKER_OUT": valid,
+            "FAKE_SELECTOR_OUT": valid,
         },
         capture_output=True,
         text=True,
@@ -4158,25 +4211,7 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
     assert res.returncode == 0, res.stderr
     assert output.read_text() == valid + "allow_empty=false\n"
     argv = json.loads(args_file.read_text())
-    for required in (
-        "run",
-        "--rm",
-        "--runtime=runc",
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--entrypoint",
-        "python3",
-        image_id,
-        "-I",
-        "-B",
-        "/source/scripts/ci/ppu_e2e_select.py",
-        "--recipes",
-        "",
-        "fast_sanity",
-    ):
-        assert required in argv
+    assert argv[:3] == ["--recipes", "", "fast_sanity"]
 
     for bad in (
         'recipe_matrix={"include":[]}\ninjected=true\n',
@@ -4190,9 +4225,8 @@ def test_runtime_preflight_resolves_fast_sanity_matrix_in_isolated_container(
                 **os.environ,
                 "PATH": f"{bin_dir}:{os.environ['PATH']}",
                 "SOURCE_DIR": str(src_dir),
-                "IMAGE_ID": image_id,
                 "GITHUB_OUTPUT": str(bad_out),
-                "FAKE_DOCKER_OUT": bad,
+                "FAKE_SELECTOR_OUT": bad,
             },
             capture_output=True,
             text=True,
@@ -4240,7 +4274,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
         ("false", "100", "1700000000", False),
     ):
         out_file = tmp_path / f"out-{pr_mode}-{build_run}-{ready_epoch or 'empty'}"
-        env_file = tmp_path / f"env-{pr_mode}-{build_run}-{ready_epoch or 'empty'}"
         runner_tmp = tmp_path / f"rt-{pr_mode}-{build_run}-{ready_epoch or 'empty'}"
         runner_tmp.mkdir()
         res = subprocess.run(
@@ -4255,7 +4288,7 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
                 "RUNNER_TEMP": str(runner_tmp),
                 "READY_EPOCH": ready_epoch,
                 "GITHUB_OUTPUT": str(out_file),
-                "GITHUB_ENV": str(env_file),
+                "PPU_CI_NAS_DEVOPS_ROOT": str(tmp_path / f"nas-{pr_mode}-{build_run}"),
             },
             capture_output=True,
             text=True,
@@ -4263,6 +4296,8 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
         assert (res.returncode == 0) is ok, res.stderr
         if ok:
             kv = dict(line.split("=", 1) for line in out_file.read_text().splitlines())
+            assert kv["log_dir"]
+            assert kv["art_exchange"]
             if not ready_epoch.isdigit():
                 assert kv["queue_s"] == "0"
             else:
@@ -4270,10 +4305,7 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_matrix_and_runs_two_way
 
 
 def test_ppu_gate_avoids_hosted_runner_queue_except_when_skip_ppu_is_set(build_jobs):
-    gate_runs_on = build_jobs["gate"]["runs-on"]
-    assert expression(gate_runs_on, {"inputs.skip_ppu": False}) == "8-ppu-m890p"
-    assert expression(gate_runs_on, {}) == "8-ppu-m890p"
-    assert expression(gate_runs_on, {"inputs.skip_ppu": True}) == "ubuntu-latest"
+    assert build_jobs["gate"]["runs-on"] == "ubuntu-latest"
 
 
 def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
@@ -4468,19 +4500,22 @@ def test_isolated_self_hosted_checkouts_clean_up_on_job_exit():
             ("source_rel", "trusted_rel"),
         ),
         ("_ppu-kernel-perf.yaml", "kernel-perf"): ("runtime", ("source_rel",)),
-        ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel",)),
+        ("_ppu-model-tests.yaml", "e2e"): ("runtime", ("source_rel", "trusted_rel")),
         ("_ppu-pin-ut.yaml", "pin-unit-tests"): (
             "runtime",
-            ("source_rel", "upstream_rel"),
+            ("source_rel", "trusted_rel", "upstream_rel"),
         ),
-        ("_ppu-recipe-fast-sanity.yaml", "sanity"): ("runtime", ("source_rel",)),
+        ("_ppu-recipe-fast-sanity.yaml", "sanity"): (
+            "runtime",
+            ("source_rel", "trusted_rel"),
+        ),
         ("_ppu-recipe-model-sanity.yaml", "sanity"): (
             "runtime",
             ("source_rel", "trusted_rel"),
         ),
         ("_ppu-upstream-reuse.yaml", "upstream-reuse"): (
             "runtime",
-            ("source_rel", "upstream_rel"),
+            ("source_rel", "trusted_rel", "upstream_rel"),
         ),
         ("ppu-accuracy-nightly.yaml", "resolve-image"): (
             "workspace",
@@ -4644,21 +4679,25 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     runner_tmp = tmp_path / "runner_tmp"
     runner_tmp.mkdir()
-    args_file = tmp_path / "docker-args.json"
+    args_file = tmp_path / "selector-args.json"
     mounted_file = tmp_path / "mounted-changed-files.txt"
-    docker = bin_dir / "docker"
-    docker.write_text(
+    py_shim = bin_dir / "python3"
+    py_shim.write_text(
         f"#!{sys.executable}\n"
-        "import json, os, pathlib, sys\n"
-        f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
-        "for a in sys.argv[1:]:\n"
-        "    if a.startswith('type=bind,') and 'target=/changed_files.txt' in a:\n"
-        "        src = a.split('source=', 1)[1].split(',', 1)[0]\n"
-        f"        open({str(mounted_file)!r}, 'w').write(pathlib.Path(src).read_text())\n"
-        'sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3"}]}\\n\'))\n'
+        "import json, os, pathlib, runpy, sys\n"
+        "if len(sys.argv) >= 4 and sys.argv[1:3] == ['-s', '-B'] and sys.argv[3].endswith('ppu_e2e_select.py'):\n"
+        f"    open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[4:]))\n"
+        "    for i, a in enumerate(sys.argv[4:]):\n"
+        "        if a == '--changed-files-file' and i + 1 < len(sys.argv[4:]):\n"
+        f"            open({str(mounted_file)!r}, 'w').write(pathlib.Path(sys.argv[4:][i + 1]).read_text())\n"
+        '    sys.stdout.write(os.environ.get(\'MOCK_MATRIX\', \'recipe_matrix={"include":[{"key":"glm-5.3"}]}\\n\'))\n'
+        "elif sys.argv[1:4] == ['-s', '-c', 'import yaml']:\n"
+        "    pass\n"
+        "else:\n"
+        "    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
+        encoding="utf-8",
     )
-    docker.chmod(0o755)
-    image_id = "sha256:" + "b" * 64
+    py_shim.chmod(0o755)
 
     # A new workflow without path inputs opts into PR core selection explicitly.
     subprocess.run(
@@ -4667,21 +4706,20 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
-            "IMAGE_ID": image_id,
             "GITHUB_OUTPUT": str(tmp_path / "out-core"),
             "RUN_ALL_TESTS": "false",
             "CHANGED_FILES_JSON": "",
         },
         check=True,
     )
-    assert json.loads(args_file.read_text())[-4:] == [
+    assert json.loads(args_file.read_text()) == [
         "--recipes",
         "",
         "fast_sanity",
         "--pr-default",
     ]
 
-    # 1. RUN_ALL_TESTS=true passes --include-all without mounting changed files.
+    # 1. RUN_ALL_TESTS=true passes --include-all without changed files.
     out_all = tmp_path / "out-all"
     res_all = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", step["run"]],
@@ -4690,7 +4728,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
             "TRUSTED_DIR": str(trusted_dir),
-            "IMAGE_ID": image_id,
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_all),
             "RUN_ALL_TESTS": "true",
@@ -4715,7 +4752,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
             "TRUSTED_DIR": str(trusted_dir),
-            "IMAGE_ID": image_id,
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_all_empty),
             "RUN_ALL_TESTS": "true",
@@ -4727,7 +4763,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
     assert res_all_empty.returncode != 0
 
-    # 2. CHANGED_FILES_JSON (asset-only) mounts readonly /changed_files.txt and authorizes empty matrix.
+    # 2. CHANGED_FILES_JSON (asset-only) passes --changed-files-file and authorizes empty matrix.
     out_changed = tmp_path / "out-changed"
     res_changed = subprocess.run(
         ["bash", "-euo", "pipefail", "-c", step["run"]],
@@ -4736,7 +4772,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
             "TRUSTED_DIR": str(trusted_dir),
-            "IMAGE_ID": image_id,
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_changed),
             "RUN_ALL_TESTS": "false",
@@ -4749,7 +4784,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     assert res_changed.returncode == 0, res_changed.stderr
     argv_changed = json.loads(args_file.read_text())
     assert "--changed-files-file" in argv_changed
-    assert "/changed_files.txt" in argv_changed
     assert mounted_file.read_text() == "tests/ppu/policy/models/glm-5.3-decode.yaml\n"
     assert "allow_empty=true" in out_changed.read_text()
     assert list(runner_tmp.iterdir()) == []
@@ -4763,7 +4797,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(src_dir),
             "TRUSTED_DIR": str(trusted_dir),
-            "IMAGE_ID": image_id,
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_code_empty),
             "RUN_ALL_TESTS": "false",
@@ -4789,7 +4822,6 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "SOURCE_DIR": str(legacy_src),
             "TRUSTED_DIR": str(trusted_dir),
-            "IMAGE_ID": image_id,
             "RUNNER_TEMP": str(runner_tmp),
             "GITHUB_OUTPUT": str(out_legacy),
             "RUN_ALL_TESTS": "true",
@@ -4839,7 +4871,7 @@ def test_runtime_preflight_forwards_run_all_changed_files_and_empty_matrix_guard
     )
 
     gate = build_jobs["gate"]["steps"][0]["run"].replace(
-        "python - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
+        "python3 - <<'PYTHON'", f"{sys.executable} - <<'PYTHON'"
     )
     gate_results = {
         "runtime-image": {
@@ -5064,3 +5096,91 @@ def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
             assert res.returncode == 0, res.stderr
             assert res.stdout == expected_stdout
             assert changed_out.read_text(encoding="utf-8") == expected_file
+
+
+def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_invariants():
+    ppu_ci = workflow("ppu-build-and-test.yaml")
+    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-latest"
+    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-latest"
+    assert "8-ppu-m890p" not in (WORKFLOWS / "ppu-build-and-test.yaml").read_text(
+        encoding="utf-8"
+    )
+
+    pr_device_jobs = {
+        "_ppu-pin-ut.yaml": ("pin-unit-tests", "pin-ut"),
+        "_ppu-upstream-reuse.yaml": ("upstream-reuse", "upstream-reuse"),
+        "_ppu-recipe-fast-sanity.yaml": ("sanity", "recipe-sanity"),
+        "_ppu-model-tests.yaml": ("e2e", "model-test"),
+    }
+    for filename, (job_id, mode) in pr_device_jobs.items():
+        job = workflow(filename)["jobs"][job_id]
+        assert job["runs-on"] == "sail-cluster", f"{filename}:{job_id}"
+        assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+
+        steps = job["steps"]
+        runtime_prep = next(s for s in steps if s.get("id") == "runtime")
+        prep_script = runtime_prep["run"]
+        assert "::add-mask::" in prep_script
+        assert "log_dir=" in prep_script
+        assert "art_exchange=" in prep_script
+        assert "mktemp -d" in prep_script
+        assert "GIT_CONFIG_GLOBAL" not in prep_script
+        assert "GIT_CONFIG_NOSYSTEM" not in prep_script
+
+        trusted_checkout = next(
+            s for s in steps if s.get("name") == "Check out trusted K8s entrypoint"
+        )
+        assert trusted_checkout["uses"].startswith("actions/checkout@")
+        assert trusted_checkout["with"]["ref"] == "${{ github.sha }}"
+        assert (
+            trusted_checkout["with"]["sparse-checkout"]
+            == "scripts/ci/ppu_k8s_pod_entrypoint.sh"
+        )
+        assert trusted_checkout["with"]["persist-credentials"] is False
+
+        trusted_verify = next(
+            s
+            for s in steps
+            if s.get("name") == "Verify trusted K8s entrypoint revision"
+        )
+        assert "github.sha" in str(trusted_verify.get("env", {}))
+        assert "rev-parse HEAD" in trusted_verify["run"]
+        assert '-C "$TRUSTED_DIR"' in trusted_verify["run"]
+
+        cluster_step = next(
+            s for s in steps if s.get("uses") == "t-head/ci-infra/cluster-run@main"
+        )
+        with_cfg = cluster_step["with"]
+        assert with_cfg["namespace"] == "ppu-sched"
+        assert with_cfg["nnodes"] == 0
+        assert with_cfg["node_selector"] == "board-type=ZW-M890P"
+        assert with_cfg["log_dir"] == "${{ steps.runtime.outputs.log_dir }}"
+        assert with_cfg["source_dir"] == "/workspace/staged"
+        assert with_cfg["image"] == "${{ steps.runtime-image.outputs.image }}"
+        assert int(with_cfg["timeout_minutes"]) > 0
+        assert int(with_cfg["execution_timeout_minutes"]) > 0
+        assert "host_network" not in with_cfg
+        assert "host_ipc" not in with_cfg
+        assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
+
+        collect_step = next(
+            s
+            for s in steps
+            if s.get("name") == "Collect K8s pod artifacts and clean NAS exchange"
+        )
+        assert (
+            collect_step.get("if") == "always() && steps.runtime.outcome == 'success'"
+        )
+        collect_script = collect_step["run"]
+        assert "artifacts.tar.gz" in collect_script
+        assert "/wl_nas/devops/vllm-sail-ci-*" in collect_script
+        assert 'rm -rf -- "${ART_EXCHANGE_DIR}"' in collect_script
+
+    non_pr_device_jobs = [
+        ("_ppu-accuracy-tests.yaml", "accuracy"),
+        ("_ppu-recipe-model-sanity.yaml", "sanity"),
+        ("_ppu-kernel-perf.yaml", "kernel-perf"),
+        ("_ppu-ops-tests.yaml", "ops-tests"),
+    ]
+    for filename, job_id in non_pr_device_jobs:
+        assert workflow(filename)["jobs"][job_id]["runs-on"] == "8-ppu-m890p"
