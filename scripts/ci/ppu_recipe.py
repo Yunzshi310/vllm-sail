@@ -5766,6 +5766,67 @@ def _format_catalog_gate_tiers(tiers: Sequence[str]) -> str:
     return ", ".join(_md_code(t) for t in ordered)
 
 
+def model_sanity_has_accuracy_golden(
+    policy: Mapping[str, Any], resolved: Mapping[str, Any]
+) -> bool:
+    stages = policy["tiers"]["model_sanity"]["stages"]
+    if (policy.get("accuracy_gate") or {}).get("method") != "golden_band" or not any(
+        stage["kind"] == "evalscope" for stage in stages
+    ):
+        return False
+
+    repo_root = str(REPO_ROOT)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    accuracy = importlib.import_module("tests.e2e.models._accuracy_gate")
+    # The model_sanity selector and runner currently target M890.
+    golden = accuracy.golden_filename(resolved["golden_model_key"], "890p")
+    return (REPO_ROOT / "tests" / "e2e" / "models" / "_golden" / golden).is_file()
+
+
+def _render_ci_coverage_summary(
+    catalog_gates: Mapping[tuple[str, str, str, str | None], set[str]],
+) -> list[str]:
+    hardware_names = {"zhenwu_810e": "Zhenwu 810E", "zhenwu_m890": "Zhenwu M890"}
+    by_hardware: dict[str, list[set[str]]] = {}
+    for (_, _, hardware, _), gates in catalog_gates.items():
+        by_hardware.setdefault(hardware, []).append(gates)
+
+    rows: list[list[str]] = []
+    for hardware, combinations in [
+        *sorted(by_hardware.items()),
+        ("Total", list(catalog_gates.values())),
+    ]:
+        hard_gated = sum(
+            bool(gates & {"PR core", "nightly_golden"}) for gates in combinations
+        )
+        total = len(combinations)
+        hard_gate_rate = hard_gated / total if total else 0.0
+        rows.append(
+            [
+                hardware_names.get(hardware, hardware),
+                str(total),
+                str(sum("PR core" in gates for gates in combinations)),
+                str(sum("PR on-change" in gates for gates in combinations)),
+                str(sum("nightly_golden" in gates for gates in combinations)),
+                f"{hard_gated} ({hard_gate_rate:.1%})",
+                str(sum(not gates for gates in combinations)),
+            ]
+        )
+    return _render_md_table(
+        [
+            "Hardware",
+            "Defined",
+            "PR core",
+            "PR on-change",
+            "Nightly with golden",
+            "Hard-gated",
+            "Static only",
+        ],
+        rows,
+    )
+
+
 def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
     """Render the PR, Nightly, and Catalog PPU CI recipe matrix Markdown document."""
     ci_dir = str(Path(__file__).resolve().parent)
@@ -5791,12 +5852,12 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("fast_sanity")
         pr_mode = (
             "PR core"
             if pol_doc.get("tiers", {}).get("fast_sanity", {}).get("pr_default", True)
             else "PR on-change"
         )
+        gate_tiers_by_key.setdefault(gate_key, set()).update(("fast_sanity", pr_mode))
         fast_rows.append(
             [
                 _md_link(entry["key"], entry["policy_path"], base_dir=doc_dir),
@@ -5822,7 +5883,10 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
             resolved["hardware"],
             resolved["preset"],
         )
-        gate_tiers_by_key.setdefault(gate_key, set()).add("model_sanity")
+        gates = gate_tiers_by_key.setdefault(gate_key, set())
+        gates.add("model_sanity")
+        if model_sanity_has_accuracy_golden(pol_doc, resolved):
+            gates.add("nightly_golden")
         replaces_text = (
             ", ".join(_md_code(case_id) for case_id in replaces)
             if replaces
@@ -5846,6 +5910,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         )
 
     catalog_rows: list[list[str]] = []
+    catalog_gates: dict[tuple[str, str, str, str | None], set[str]] = {}
     recipes_root = REPO_ROOT / "tests" / "ppu" / "recipes"
     if recipes_root.is_dir():
         recipe_files = sorted(
@@ -5868,7 +5933,8 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                     item["hardware"],
                     preset_name,
                 )
-                tiers = sorted(gate_tiers_by_key.get(gate_key, set()))
+                gates = gate_tiers_by_key.get(gate_key, set())
+                catalog_gates[gate_key] = gates
                 preset_cell = (
                     _md_code(preset_name) if preset_name is not None else "— (baseline)"
                 )
@@ -5878,7 +5944,7 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
                         f"{_md_code(item['variant'])} ({_md_code(resolved['precision'])})",
                         preset_cell,
                         _format_topology_summary(resolved),
-                        _format_catalog_gate_tiers(tiers),
+                        _format_catalog_gate_tiers(sorted(gates)),
                         _format_flags_and_env(
                             resolved["flags"], resolved["server_env"]
                         ),
@@ -5913,9 +5979,18 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "# PPU Recipe CI Matrix",
         "",
-        "This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,",
-        "and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.",
+        "This document uses the GitHub Actions selector with `tests/ppu/recipes/`,",
+        "`tests/ppu/policy/models/`, `tests/e2e/models/_golden/`, and `scripts/ci/ppu_e2e_models.json`.",
         f"For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md]({authoring_rel}).",
+        "",
+        "## CI Coverage Summary",
+        "",
+        "Each combination is a recipe, hardware, variant, and preset. Hard-gated counts",
+        "the union of PR core and Nightly with a committed accuracy golden. PR on-change",
+        "can overlap with Nightly. Static-only combinations have catalog validation only.",
+        "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
+        "",
+        *_render_ci_coverage_summary(catalog_gates),
         "",
         "## Configuration Resolution Rules",
         "",

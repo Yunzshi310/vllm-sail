@@ -8429,3 +8429,47 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
+
+
+def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
+    catalog = {
+        ("a.yaml", "default", "zhenwu_m890", None): {
+            "fast_sanity",
+            "PR core",
+            "model_sanity",
+            "nightly_golden",
+        },
+        ("a.yaml", "default", "zhenwu_m890", "decode"): {"fast_sanity", "PR on-change"},
+        ("b.yaml", "default", "zhenwu_m890", None): {"model_sanity"},
+        ("c.yaml", "default", "zhenwu_810e", None): set(),
+    }
+
+    assert ppu_recipe._render_ci_coverage_summary(catalog)[2:] == [
+        "| Zhenwu 810E | 1 | 0 | 0 | 0 | 0 (0.0%) | 1 |",
+        "| Zhenwu M890 | 3 | 1 | 1 | 1 | 1 (33.3%) | 0 |",
+        "| Total | 4 | 1 | 1 | 1 | 1 (25.0%) | 1 |",
+    ]
+
+
+def test_model_sanity_coverage_requires_committed_accuracy_golden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.e2e.models import _accuracy_gate as accuracy
+
+    monkeypatch.setattr(ppu_recipe, "REPO_ROOT", tmp_path)
+    policy = {
+        "accuracy_gate": {"method": "golden_band"},
+        "tiers": {"model_sanity": {"stages": [{"kind": "evalscope"}]}},
+    }
+    resolved = {"golden_model_key": "sample"}
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    golden_dir = tmp_path / "tests" / "e2e" / "models" / "_golden"
+    golden_dir.mkdir(parents=True)
+    (golden_dir / accuracy.pending_golden_filename("sample", "890p")).touch()
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+
+    (golden_dir / accuracy.golden_filename("sample", "890p")).touch()
+    assert ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)
+    policy["tiers"]["model_sanity"]["stages"] = [{"kind": "sanity"}]
+    assert not ppu_recipe.model_sanity_has_accuracy_golden(policy, resolved)

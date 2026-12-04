@@ -2,9 +2,22 @@
 
 # PPU Recipe CI Matrix
 
-This document is generated from `tests/ppu/recipes/`, `tests/ppu/policy/models/`,
-and `scripts/ci/ppu_e2e_models.json` using the same selector logic as GitHub Actions.
+This document uses the GitHub Actions selector with `tests/ppu/recipes/`,
+`tests/ppu/policy/models/`, `tests/e2e/models/_golden/`, and `scripts/ci/ppu_e2e_models.json`.
 For recipe/preset authoring rules, hardware-precision bindings, and CI gate admission criteria, see [AUTHORING.md](AUTHORING.md).
+
+## CI Coverage Summary
+
+Each combination is a recipe, hardware, variant, and preset. Hard-gated counts
+the union of PR core and Nightly with a committed accuracy golden. PR on-change
+can overlap with Nightly. Static-only combinations have catalog validation only.
+These counts describe configured Recipe CI. Legacy accuracy cases appear below.
+
+| Hardware | Defined | PR core | PR on-change | Nightly with golden | Hard-gated | Static only |
+| --- | --- | --- | --- | --- | --- | --- |
+| Zhenwu 810E | 32 | 0 | 0 | 0 | 0 (0.0%) | 32 |
+| Zhenwu M890 | 84 | 11 | 11 | 13 | 14 (16.7%) | 62 |
+| Total | 116 | 11 | 11 | 13 | 14 (12.1%) | 94 |
 
 ## Configuration Resolution Rules
 
