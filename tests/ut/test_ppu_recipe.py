@@ -8425,7 +8425,8 @@ def test_render_matrix_marks_pr_core_and_on_change_policies() -> None:
     rendered = ppu_recipe.render_ci_matrix_markdown()
     assert "(PR core)" in rendered
     assert "(PR on-change)" in rendered
-    assert "PR default tiering in `fast_sanity`" in rendered
+    assert "**PR core** is the default `fast_sanity` selection" in rendered
+    assert "**PR on-change** (`pr_default: false`)" in rendered
     assert ppu_recipe.render_ci_matrix_markdown() == (
         ROOT / "tests" / "ppu" / "README.md"
     ).read_text(encoding="utf-8")
@@ -8440,14 +8441,23 @@ def test_ci_coverage_summary_deduplicates_hard_gates() -> None:
             "nightly_golden",
         },
         ("a.yaml", "default", "zhenwu_m890", "decode"): {"fast_sanity", "PR on-change"},
+        ("a.yaml", "default", "zhenwu_m890", "prefill"): {
+            "fast_sanity",
+            "PR on-change",
+            "model_sanity",
+            "nightly_golden",
+        },
         ("b.yaml", "default", "zhenwu_m890", None): {"model_sanity"},
         ("c.yaml", "default", "zhenwu_810e", None): set(),
     }
 
     assert ppu_recipe._render_ci_coverage_summary(catalog)[2:] == [
         "| Zhenwu 810E | 1 | 0 | 0 | 0 | 0 (0.0%) | 1 |",
-        "| Zhenwu M890 | 3 | 1 | 1 | 1 | 1 (33.3%) | 0 |",
-        "| Total | 4 | 1 | 1 | 1 | 1 (25.0%) | 1 |",
+        "| Zhenwu M890 | 4 | 1 | 2 | 2 | 2 (50.0%) | 0 |",
+        "| Total | 5 | 1 | 2 | 2 | 2 (40.0%) | 1 |",
+        "",
+        "For Zhenwu M890, **1 PR core + 2 Nightly with golden − 1 in both = 2 hard-gated** out of 4 (50.0%).",
+        "The 2 PR on-change combinations include **1 with a hard gate** (1 via Nightly) and **1 with conditional PR coverage only**.",
     ]
 
 

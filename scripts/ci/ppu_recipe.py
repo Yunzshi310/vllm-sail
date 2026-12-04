@@ -5793,37 +5793,64 @@ def _render_ci_coverage_summary(
         by_hardware.setdefault(hardware, []).append(gates)
 
     rows: list[list[str]] = []
+    example: list[str] = []
+    hard_gate_lanes = {"PR core", "nightly_golden"}
     for hardware, combinations in [
         *sorted(by_hardware.items()),
         ("Total", list(catalog_gates.values())),
     ]:
-        hard_gated = sum(
-            bool(gates & {"PR core", "nightly_golden"}) for gates in combinations
-        )
+        pr_core = sum("PR core" in gates for gates in combinations)
+        pr_on_change = sum("PR on-change" in gates for gates in combinations)
+        nightly_golden = sum("nightly_golden" in gates for gates in combinations)
+        hard_gated = sum(bool(gates & hard_gate_lanes) for gates in combinations)
         total = len(combinations)
         hard_gate_rate = hard_gated / total if total else 0.0
         rows.append(
             [
                 hardware_names.get(hardware, hardware),
                 str(total),
-                str(sum("PR core" in gates for gates in combinations)),
-                str(sum("PR on-change" in gates for gates in combinations)),
-                str(sum("nightly_golden" in gates for gates in combinations)),
+                str(pr_core),
+                str(pr_on_change),
+                str(nightly_golden),
                 f"{hard_gated} ({hard_gate_rate:.1%})",
                 str(sum(not gates for gates in combinations)),
             ]
         )
-    return _render_md_table(
-        [
-            "Hardware",
-            "Defined",
-            "PR core",
-            "PR on-change",
-            "Nightly with golden",
-            "Hard-gated",
-            "Static only",
-        ],
-        rows,
+        if hardware == "zhenwu_m890":
+            overlap = pr_core + nightly_golden - hard_gated
+            example = [
+                "",
+                f"For Zhenwu M890, **{pr_core} PR core + {nightly_golden} Nightly with golden"
+                f" − {overlap} in both = {hard_gated} hard-gated** out of {total} ({hard_gate_rate:.1%}).",
+            ]
+            if pr_on_change:
+                on_change_with_gate = sum(
+                    "PR on-change" in gates and bool(gates & hard_gate_lanes)
+                    for gates in combinations
+                )
+                on_change_with_nightly = sum(
+                    {"PR on-change", "nightly_golden"} <= gates
+                    for gates in combinations
+                )
+                example.append(
+                    f"The {pr_on_change} PR on-change combinations include"
+                    f" **{on_change_with_gate} with a hard gate** ({on_change_with_nightly} via Nightly) and"
+                    f" **{pr_on_change - on_change_with_gate} with conditional PR coverage only**."
+                )
+    return (
+        _render_md_table(
+            [
+                "Hardware",
+                "Defined",
+                "PR core",
+                "PR on-change",
+                "Nightly with golden",
+                "Hard-gated",
+                "Static only",
+            ],
+            rows,
+        )
+        + example
     )
 
 
@@ -5985,9 +6012,13 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "## CI Coverage Summary",
         "",
-        "Each combination is a recipe, hardware, variant, and preset. Hard-gated counts",
-        "the union of PR core and Nightly with a committed accuracy golden. PR on-change",
-        "can overlap with Nightly. Static-only combinations have catalog validation only.",
+        "Each combination is a recipe, hardware, variant, and preset.",
+        "",
+        "- **PR core** is the default `fast_sanity` selection for a general code PR (`pr_default: true`). PRs that change only Recipe, policy, golden, or probe files select the affected policies.",
+        "- **PR on-change** (`pr_default: false`) is selected when its Recipe, policy, golden, probe, model code, or applicable shared DP/EP code changes. Explicit selection or `ready-run-all-tests` can also include it.",
+        "- **Hard-gated** counts each combination once if it has PR core or a Nightly with a committed accuracy golden. An on-change combination contributes when it also has one of those gates.",
+        "- **Static only** counts combinations with catalog validation only.",
+        "",
         "These counts describe configured Recipe CI. Legacy accuracy cases appear below.",
         "",
         *_render_ci_coverage_summary(catalog_gates),
@@ -5996,7 +6027,6 @@ def render_ci_matrix_markdown(*, base_dir: Path | None = None) -> str:
         "",
         "- **Resolution order**: `model.base_args` -> `variants.<variant>` (default: `default`) -> `hardware_overrides.<hardware>` -> `ppu.default_features` -> optional `presets.<preset>` -> policy runtime switches (`--enable-prefix-caching`, `--load-format dummy`, `--hf-overrides`).",
         "- **Auto layer override in `fast_sanity`**: When `layer_override: auto` (default), the runner inspects local checkpoint metadata (`config.json` and safetensors headers) to select the minimal prefix covering every distinct layer archetype (`2..8` layers), or runs full layers when prefix coverage exceeds the cap or the architecture is segmented.",
-        "- **PR default tiering in `fast_sanity`**: Policies with `tiers.fast_sanity.pr_default: true` (default, labeled `PR core`) run on general code PRs; derived policies with `pr_default: false` (`PR on-change`) wake up when their recipe/policy/golden/probe or model-specific code changes, when explicitly requested, or when `ready-run-all-tests` is set. Recipe/policy/golden/probe-only PRs prune unrelated models and run only the affected policies.",
         "- **Default preset behavior**: When a policy does not specify `preset`, CI runs the recipe's default baseline configuration. Named presets (such as `decode`, `decode_ep`, `dp_ep_low_latency`, or `pd_prefill`/`pd_decode`) are not applied unless explicitly selected by a policy or `--preset`.",
         "- **Shared server in `model_sanity`**: All stages in `model_sanity` run against one server process; when a `bench` stage is present, the runner injects `VLLM_SERVER_DEV_MODE=1` into the server process environment for cache resets between concurrency points.",
         "- **Regenerate / verify**:",
