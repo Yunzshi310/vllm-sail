@@ -106,12 +106,15 @@ jobs:
         with:
           github-server-url: https://github.com
           ref: ${{ github.sha }}
-          sparse-checkout: scripts/ci/ppu_k8s_pod_entrypoint.sh
+          sparse-checkout: |
+            scripts/ci/ppu_k8s_pod_entrypoint.sh
+            scripts/ci/ppu_recipe_retention.py
           sparse-checkout-cone-mode: false
           path: ${{ steps.runtime.outputs.trusted_rel }}
           persist-credentials: false
 
       - name: Verify trusted K8s entrypoint revision
+        id: verify-trusted
         env:
           EXPECTED_SHA: ${{ github.sha }}
           TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
@@ -254,6 +257,7 @@ jobs:
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" pin-ut
 
       - name: Collect and validate K8s pod artifacts
+        id: collect
         if: always() && steps.runtime.outcome == 'success'
         env:
           LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
@@ -530,6 +534,20 @@ jobs:
           finally:
               shutil.rmtree(stage_path, ignore_errors=True)
           PY
+
+      - name: Retain private pin UT failure logs
+        if: >-
+          always() && steps.verify-trusted.outcome == 'success' &&
+          (steps.cluster.outcome == 'failure' || steps.collect.outcome == 'failure')
+        env:
+          TRUSTED_DIR: ${{ steps.runtime.outputs.trusted }}
+          PPU_CI_SOURCE_SHA: ${{ inputs.pr_head_sha || github.sha }}
+          PPU_CI_ARTIFACT_DIR: ${{ steps.runtime.outputs.artifacts }}
+          LOG_DIR: ${{ steps.runtime.outputs.log_dir }}
+          JOB_NAME: ${{ steps.cluster.outputs.job_name }}
+          TIER: pin_ut
+          MODEL_KEY: main-verified
+        run: python3 -I "${TRUSTED_DIR}/scripts/ci/ppu_recipe_retention.py"
 
       - name: Upload pin UT diagnostics
         if: always()
