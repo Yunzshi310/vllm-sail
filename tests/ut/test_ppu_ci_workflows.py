@@ -5634,10 +5634,13 @@ def test_k8s_pin_ut_retains_failure_logs(tmp_path, case):
         monitor.write_text("[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK\n")
         expected_logs["environment.log"] = message
     elif case == "monitor":
-        expected_logs[monitor.name] = "worker failed before results could be produced\n"
+        expected_logs[monitor.name] = (
+            "worker failed before results could be produced\nretry \n"
+        )
         monitor.write_text(
-            expected_logs[monitor.name]
-            + "[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 0 ZGF0YQ==\n"
+            "worker failed before results could be produced\n"
+            "[worker-0] SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 0 ZGF0YQ==\n"
+            "retry SAIL_K8S_ARTIFACT_BUNDLE_CHUNK 0123456789abcdef 1 ZGF0YQ==\n"
         )
     elif case == "symlink":
         monitor.symlink_to(setup_log)

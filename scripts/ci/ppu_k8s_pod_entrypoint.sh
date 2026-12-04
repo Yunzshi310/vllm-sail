@@ -398,8 +398,12 @@ else
     fi
     if [[ "${cuda_state}" == "list" ]]; then
         resolved_cuda="${cuda_canon}"
-    else
+    elif [[ "${nvidia_canon}" == "${local_ordinals}" ]]; then
         resolved_cuda="${local_ordinals}"
+    else
+        printf 'Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=%s\n' \
+            "${nvidia_canon}" >&2
+        exit 2
     fi
 fi
 

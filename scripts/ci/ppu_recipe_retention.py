@@ -32,6 +32,9 @@ ARTIFACT_FRAME = re.compile(
     rb"^(?:\[worker-0\] |\d{4}-\d\d-\d\dT[\d:.]+Z )?"
     rb"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) "
 )
+ARTIFACT_FRAME_INLINE = re.compile(
+    rb"SAIL_K8S_ARTIFACT_BUNDLE_(?:BEGIN|CHUNK|END|ERROR) "
+)
 
 
 def _check_dir_mode(directory: Path, *allowed_modes: int) -> None:
@@ -164,8 +167,17 @@ def retain(environ) -> None:
             if pin_ut and name == "monitor.log":
                 with source.open("rb") as monitor, copied.open("wb") as output:
                     for line in monitor:
-                        if not ARTIFACT_FRAME.match(line):
-                            output.write(line)
+                        if ARTIFACT_FRAME.match(line):
+                            continue
+                        inline = ARTIFACT_FRAME_INLINE.search(line)
+                        if inline is not None:
+                            prefix = line[: inline.start()]
+                            if prefix.strip():
+                                output.write(
+                                    prefix + (b"\n" if line.endswith(b"\n") else b"")
+                                )
+                            continue
+                        output.write(line)
             else:
                 shutil.copyfile(source, copied)
             copied.chmod(0o600)

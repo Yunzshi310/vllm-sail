@@ -527,8 +527,9 @@ def _install_fake_torch(
             {"NVIDIA_VISIBLE_DEVICES": "6,7", "CUDA_VISIBLE_DEVICES": "6, 7"},
             "6,7",
         ),
-        # Fallback when torch is unavailable in the runtime probe.
-        ("pin-ut", "1", None, {"NVIDIA_VISIBLE_DEVICES": "3"}, "0"),
+        # Fallback when torch is unavailable in the runtime probe: allow only
+        # identity mappings (host ordinals already equal 0..K-1) or explicit CUDA_VISIBLE_DEVICES.
+        ("pin-ut", "1", None, {"NVIDIA_VISIBLE_DEVICES": "0"}, "0"),
         ("pin-ut", "1", None, {"CUDA_VISIBLE_DEVICES": "3"}, "3"),
     ],
 )
@@ -715,6 +716,18 @@ def test_k8s_pod_entrypoint_resolves_visible_device_assignments(
             {"NVIDIA_VISIBLE_DEVICES": "3", "CUDA_VISIBLE_DEVICES": "3"},
             "CUDA_VISIBLE_DEVICES=3 exposes 0 PPU device(s), expected 1",
         ),
+        (
+            "1",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "3"},
+            "Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=3",
+        ),
+        (
+            "2",
+            None,
+            {"NVIDIA_VISIBLE_DEVICES": "6,7"},
+            "Unable to probe container PPU isolation to safely map NVIDIA_VISIBLE_DEVICES=6,7",
+        ),
     ],
 )
 def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
@@ -744,3 +757,34 @@ def test_k8s_pod_entrypoint_rejects_missing_or_conflicting_devices(
     )
     assert res.returncode == 2
     assert expected_err in res.stderr
+
+
+@pytest.mark.parametrize(
+    "mode", ["pin-ut", "upstream-reuse", "recipe-sanity", "model-test"]
+)
+def test_k8s_pod_entrypoint_fails_closed_when_probe_unavailable_for_host_remap(
+    tmp_path, mode
+):
+    staged, container_root, bin_dir = _setup_staged_workspace(tmp_path, mode)
+    env = {
+        **_clean_host_device_env(),
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "SOURCE_DIR": str(staged),
+        "SAIL_K8S_CONTAINER_ROOT": str(container_root),
+        "SAIL_K8S_SOURCE_REL": ".ppu-test-source-100-1",
+        "SAIL_K8S_WHEELS_REL": ".ppu-test-wheels-100-1",
+        "SAIL_K8S_UPSTREAM_REL": ".ppu-test-upstream-100-1",
+        "SAIL_K8S_ART_NONCE": ART_NONCE,
+        "PPU_CI_SOURCE_SHA": SAIL_SHA,
+        "PPU_CI_DEVICE_COUNT": "1",
+        "PPU_CI_REQUIRE_PR_ARTIFACT": "false",
+        "NVIDIA_VISIBLE_DEVICES": "3",
+    }
+    res = subprocess.run(
+        ["bash", str(ENTRYPOINT), mode],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 2
+    assert "Unable to probe container PPU isolation" in res.stderr
