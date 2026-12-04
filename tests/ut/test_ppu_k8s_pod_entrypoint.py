@@ -128,6 +128,8 @@ def test_k8s_pod_entrypoint_bash_syntax():
         ["bash", "-n", str(ENTRYPOINT)], capture_output=True, text=True
     )
     assert res.returncode == 0, res.stderr
+    text = ENTRYPOINT.read_text(encoding="utf-8")
+    assert not re.search(r"\$\([^)]*<<['\"]?[A-Za-z0-9_]+['\"]?[^\n]*\|\|", text)
 
 
 @pytest.mark.parametrize(
@@ -473,9 +475,9 @@ def _install_fake_torch(
         py_shim = bin_dir / name
         py_shim.write_text(
             "#!/usr/bin/env bash\n"
-            'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-" && "$#" -eq 3 ]]; then\n'
+            'if [[ "${1:-}" == "-I" && "${2:-}" == "-B" && "${3:-}" == "-c" && "$#" -eq 4 ]]; then\n'
             f'  export PYTHONPATH="{site_dir}${{PYTHONPATH:+:${{PYTHONPATH}}}}"\n'
-            f'  exec "{sys.executable}" -B -\n'
+            f'  exec "{sys.executable}" -B -c "$4"\n'
             "fi\n"
             f'exec "{sys.executable}" "$@"\n',
             encoding="utf-8",

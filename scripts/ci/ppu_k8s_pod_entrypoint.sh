@@ -334,11 +334,7 @@ _probe_torch_device_count() {
         py_bin="$(command -v "${cand}" 2>/dev/null || true)"
         [[ -n "${py_bin}" ]] || continue
         out="$(
-            cd /tmp && "${env_cmd[@]}" "${py_bin}" -I -B - <<'PY' 2>/dev/null || true
-import torch
-
-print(int(torch.cuda.device_count()))
-PY
+            cd /tmp && "${env_cmd[@]}" "${py_bin}" -I -B -c 'import torch; print(int(torch.cuda.device_count()))' 2>/dev/null || true
         )"
         if [[ "${out}" =~ ^[0-9]+$ ]]; then
             printf '%s\n' "${out}"
