@@ -429,6 +429,7 @@
   "vllm.v1.kv_cache_interface.MLAAttentionSpec.__hash__": "additive",
   "vllm.v1.kv_cache_interface.MLAAttentionSpec.__init__": "additive",
   "vllm.v1.kv_cache_interface.MLAAttentionSpec.merge": "aaa1d3ccd845e68e64e9541604e9804a1a6dd0e5dd901c671ff99edf9bec6763",
+  "vllm.v1.sample.ops.topk_topp_sampler.flashinfer_sampler_supported": "831ad92c135249ba542cb231b16f41a9191b385616d3d09ae538da5ad9996525",
   "vllm.v1.watermarking.spec_decode.rejection_sample": "9f59cdcde62ed472d092b8ec25b08df1abdcb2941986a6102c559680a58a2ca0",
   "vllm.v1.worker.gpu.cudagraph_utils.CudaGraphManager.capture": "7412b0706451aba867a5adf38eff2709b9d0c78ac5b7324fc22f4285fb5d2b0e",
   "vllm.v1.worker.gpu.model_runner.GPUModelRunner._dummy_run": "82cd9936a8321745d0661ae52a0a24e23a9d0808213779624f6f80be7c151d10",

@@ -453,6 +453,11 @@ mapfile -t sail_wheels < <(
 [[ -s "${vllm_wheels[0]}" ]] || fail "vLLM wheel is empty"
 [[ -s "${sail_wheels[0]}" ]] || fail "vLLM SAIL wheel is empty"
 
+python "${ROOT_DIR}/scripts/ci/ppu_wheel_smoke.py" build \
+    --vllm-wheel "${vllm_wheels[0]}" \
+    --sail-wheel "${sail_wheels[0]}" \
+    2>&1 | tee "${LOG_DIR}/wheel-import-smoke.log"
+
 python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
     --sdk "${PPU_SDK}" --output "${LOG_DIR}/image-stack.json" | tee -a "${MANIFEST}"
 

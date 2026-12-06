@@ -62,11 +62,19 @@ from vllm_sail.compat import check_vllm_compatibility
 check_vllm_compatibility(force=True, strict=True)
 assert current_platform.is_ppu(), current_platform
 assert torch.cuda.is_available(), "the pin UT pod requires a PPU driver/device"
+vllm_sail.register_out_of_tree()
+from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported
+from vllm.v1.worker.gpu.sample import sampler as v1_sampler
+
+assert v1_sampler.flashinfer_sampler_supported is flashinfer_sampler_supported
+sampler_supported = flashinfer_sampler_supported()
+assert isinstance(sampler_supported, bool), sampler_supported
 print("SAIL PyTorch:", torch.__version__, torch.__file__)
 print("vLLM:", vllm.__file__)
 print("vLLM SAIL:", vllm_sail.__file__)
 print("Platform:", type(current_platform).__name__)
 print("Device capability:", current_platform.get_device_capability())
+print("FlashInfer sampler supported:", sampler_supported)
 PY
 
 cd "${ROOT_DIR}"

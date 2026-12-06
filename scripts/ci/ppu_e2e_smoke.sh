@@ -93,9 +93,18 @@ python "${ROOT_DIR}/scripts/ci/ppu_image_stack.py" verify \
 cd /tmp
 unset PYTHONPATH
 python - <<'PY'
+import vllm_sail
 from vllm_sail.compat import check_vllm_compatibility
 
 check_vllm_compatibility(force=True, strict=True)
+vllm_sail.register_out_of_tree()
+from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported
+from vllm.v1.worker.gpu.sample import sampler as v1_sampler
+
+assert v1_sampler.flashinfer_sampler_supported is flashinfer_sampler_supported
+sampler_supported = flashinfer_sampler_supported()
+assert isinstance(sampler_supported, bool), sampler_supported
+print("FlashInfer sampler supported:", sampler_supported)
 PY
 
 log "collect_env"
