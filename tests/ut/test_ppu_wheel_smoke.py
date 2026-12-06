@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -75,8 +76,12 @@ def _build_synthetic_sail_wheel(
     overrides = overrides or {}
     pkg_dir = ROOT / "vllm_sail"
     with zipfile.ZipFile(path, "w") as zf:
-        for file_path in sorted(pkg_dir.rglob("*.py")):
-            if "__pycache__" in file_path.parts:
+        for file_path in sorted(pkg_dir.rglob("*")):
+            if (
+                not file_path.is_file()
+                or "__pycache__" in file_path.parts
+                or file_path.suffix not in {".py", ".toml", ".json"}
+            ):
                 continue
             arcname = file_path.relative_to(ROOT).as_posix()
             if arcname in overrides:
@@ -84,6 +89,12 @@ def _build_synthetic_sail_wheel(
             zf.write(file_path, arcname)
         for arcname, text in overrides.items():
             zf.writestr(arcname, text)
+        manifest_arc = "vllm_sail/native/data/manifest.toml"
+        if (
+            manifest_arc not in overrides
+            and (ROOT / "csrc/upstream/manifest.toml").is_file()
+        ):
+            zf.write(ROOT / "csrc/upstream/manifest.toml", manifest_arc)
         if entry_points is not None:
             zf.writestr("vllm_sail-0.0.0.dist-info/entry_points.txt", entry_points)
         zf.writestr(
@@ -169,3 +180,135 @@ def test_build_and_runtime_scripts_wire_sampler_smoke_and_valid_bash() -> None:
             ["bash", "-n", str(script)], capture_output=True, text=True
         )
         assert proc.returncode == 0, f"{script}: {proc.stderr}"
+
+
+@pytest.mark.parametrize(
+    "init_body",
+    [
+        "def register() -> str:\n    return 'vllm_sail.platform.PPUPlatform'\n\n"
+        "def register_out_of_tree() -> None:\n    return None\n",
+        "def register() -> str:\n    return 'vllm_sail.platform.PPUPlatform'\n",
+    ],
+)
+def test_wheel_smoke_rejects_broken_general_plugin_hook(
+    tmp_path: Path, init_body: str
+) -> None:
+    vllm_whl = _build_synthetic_vllm_wheel(tmp_path / "vllm-0.0.0-py3-none-any.whl")
+    broken_whl = _build_synthetic_sail_wheel(
+        tmp_path / "sail_broken_hook.whl",
+        overrides={"vllm_sail/__init__.py": init_body},
+    )
+    with pytest.raises(RuntimeError, match="wheel import smoke failed"):
+        ppu_wheel_smoke.run_build_smoke(
+            vllm_wheel=vllm_whl, sail_wheel=broken_whl, skip_compat_check=True
+        )
+
+
+def _extract_runtime_smoke_snippet(script: Path) -> str:
+    text = script.read_text(encoding="utf-8")
+    marker = "python - <<'PY'\n"
+    start = text.index(marker) + len(marker)
+    end = text.index("\nPY\n", start)
+    return text[start:end] + "\n"
+
+
+@pytest.mark.parametrize(
+    "script_name", ["scripts/ci/ppu_pin_ut.sh", "scripts/ci/ppu_e2e_smoke.sh"]
+)
+@pytest.mark.parametrize(
+    ("patched", "probe_return", "expected_ok"),
+    [
+        (False, True, False),
+        (False, False, False),
+        (True, True, True),
+    ],
+)
+def test_runtime_smoke_blocks_fail_closed_when_patch_not_installed(
+    tmp_path: Path,
+    script_name: str,
+    patched: bool,
+    probe_return: bool,
+    expected_ok: bool,
+) -> None:
+    snippet = _extract_runtime_smoke_snippet(ROOT / script_name)
+    stub_root = tmp_path / "stubs"
+    stub_root.mkdir()
+    (stub_root / "torch.py").write_text(
+        "__version__ = '2.13.0'\n"
+        "class _Cuda:\n"
+        "    @staticmethod\n"
+        "    def is_available(): return True\n"
+        "cuda = _Cuda()\n",
+        encoding="utf-8",
+    )
+    vllm_dir = stub_root / "vllm"
+    (vllm_dir / "v1" / "sample" / "ops").mkdir(parents=True)
+    (vllm_dir / "v1" / "worker" / "gpu" / "sample").mkdir(parents=True)
+    for pkg in (
+        vllm_dir,
+        vllm_dir / "v1",
+        vllm_dir / "v1" / "sample",
+        vllm_dir / "v1" / "sample" / "ops",
+        vllm_dir / "v1" / "worker",
+        vllm_dir / "v1" / "worker" / "gpu",
+        vllm_dir / "v1" / "worker" / "gpu" / "sample",
+    ):
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (vllm_dir / "platforms.py").write_text(
+        "class _P:\n"
+        "    def is_ppu(self): return True\n"
+        "    def get_device_capability(self): return (8, 9)\n"
+        "current_platform = _P()\n",
+        encoding="utf-8",
+    )
+    (vllm_dir / "v1" / "sample" / "ops" / "topk_topp_sampler.py").write_text(
+        f"def flashinfer_sampler_supported():\n    return {probe_return!r}\n",
+        encoding="utf-8",
+    )
+    (vllm_dir / "v1" / "worker" / "gpu" / "sample" / "sampler.py").write_text(
+        "from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported\n",
+        encoding="utf-8",
+    )
+
+    sail_dir = stub_root / "vllm_sail"
+    (sail_dir / "patch").mkdir(parents=True)
+    (sail_dir / "patch" / "utils.py").write_text(
+        (ROOT / "vllm_sail/patch/utils.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (sail_dir / "patch" / "__init__.py").write_text(
+        "from vllm_sail.patch.utils import PATCH_REGISTRY, patch, patch_value\n",
+        encoding="utf-8",
+    )
+    (sail_dir / "compat.py").write_text(
+        "def check_vllm_compatibility(force=True, strict=True): return None\n",
+        encoding="utf-8",
+    )
+    (sail_dir / "_upstream_C.py").write_text("", encoding="utf-8")
+    if patched:
+        register_body = (
+            "def register_out_of_tree():\n"
+            "    from vllm.v1.sample.ops import topk_topp_sampler\n"
+            "    from vllm.v1.worker.gpu.sample import sampler\n"
+            "    from vllm_sail.patch.utils import patch\n"
+            "    orig = topk_topp_sampler.flashinfer_sampler_supported\n"
+            "    @patch('vllm.v1.sample.ops.topk_topp_sampler', 'flashinfer_sampler_supported', reason='r', remove_when='w')\n"
+            "    def wrapped():\n"
+            "        return orig()\n"
+            "    sampler.flashinfer_sampler_supported = wrapped\n"
+        )
+    else:
+        register_body = "def register_out_of_tree():\n    return None\n"
+    (sail_dir / "__init__.py").write_text(register_body, encoding="utf-8")
+
+    proc = subprocess.run(
+        [sys.executable, "-c", snippet],
+        cwd=tmp_path,
+        env={"PATH": "", "PYTHONPATH": str(stub_root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (proc.returncode == 0) is expected_ok, proc.stdout + proc.stderr
+    if expected_ok:
+        assert f"FlashInfer sampler supported: {probe_return}" in proc.stdout

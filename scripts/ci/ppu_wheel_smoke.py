@@ -35,6 +35,7 @@ _REQUIRED_SAIL_MEMBERS = (
 )
 
 _SUBPROCESS_HARNESS = r"""
+import importlib
 import importlib.machinery
 import importlib.util
 import json
@@ -46,6 +47,8 @@ unpack_dir = Path(sys.argv[1]).resolve()
 repo_root = Path(sys.argv[2]).resolve()
 probe_source = sys.argv[3]
 skip_compat_check = sys.argv[4] == "1"
+platform_ep_spec = sys.argv[5]
+general_ep_spec = sys.argv[6]
 
 # Ensure imports resolve strictly from the unpacked wheel, never the checkout.
 cleaned = []
@@ -62,9 +65,29 @@ for entry in sys.path:
     cleaned.append(entry)
 sys.path[:] = [str(unpack_dir), *cleaned]
 
+
+def _resolve_entry_point(spec: str):
+    mod_name, sep, attr_path = spec.partition(":")
+    if not sep or not mod_name or not attr_path:
+        raise SystemExit(f"Invalid entry-point spec: {spec!r}")
+    module = importlib.import_module(mod_name)
+    mod_file = getattr(module, "__file__", None)
+    if mod_file is None or not Path(mod_file).resolve().is_relative_to(unpack_dir):
+        raise SystemExit(
+            f"{module.__name__} resolved outside unpacked wheel: {mod_file}"
+        )
+    obj = module
+    for attr in attr_path.split("."):
+        obj = getattr(obj, attr)
+    if not callable(obj):
+        raise SystemExit(f"Entry point {spec!r} is not callable: {obj!r}")
+    return module, obj
+
+
 import vllm_sail
 import vllm_sail.patch.bugfix as bugfix_pkg
 from vllm_sail.patch.bugfix import flashinfer_sampler_probe
+from vllm_sail.patch.utils import original_of
 
 for mod in (vllm_sail, bugfix_pkg, flashinfer_sampler_probe):
     mod_file = Path(mod.__file__).resolve()
@@ -78,16 +101,32 @@ if not skip_compat_check:
 
     check_vllm_compatibility(force=True, strict=True)
 
-# Replace vllm/torch in sys.modules with isolated stubs so the real
-# flashinfer_sampler_supported AST from the built vLLM wheel can be exercised
-# against both legacy (missing wrapper) and compatible FlashInfer environments.
+from vllm_sail.native import manifest as sail_manifest
+
+upstream_ref = sail_manifest.load().upstream_ref.strip()
+compat_vllm_version = (
+    f"0.34.0+g{upstream_ref}" if len(upstream_ref) == 40 else upstream_ref
+)
+
+# Replace external vllm/torch/flashinfer in sys.modules with isolated stubs so
+# the unpacked wheel's real plugin lifecycle (entry point -> register_out_of_tree
+# -> patch.install -> bugfix.install -> flashinfer_sampler_probe.install) runs
+# end-to-end against the real flashinfer_sampler_supported AST from vllm-*.whl.
 for name in list(sys.modules):
-    if name == "vllm" or name.startswith("vllm.") or name in ("torch", "flashinfer") or name.startswith("flashinfer."):
+    if (
+        name == "vllm"
+        or name.startswith("vllm.")
+        or name in ("torch", "flashinfer")
+        or name.startswith("flashinfer.")
+    ):
         sys.modules.pop(name, None)
 
 warnings = []
 infos = []
 logger = types.SimpleNamespace(
+    debug=lambda *_args, **_kwargs: None,
+    info=lambda *_args, **_kwargs: None,
+    warning=lambda *_args, **_kwargs: None,
     info_once=lambda msg, *args, **kwargs: infos.append((msg, args)),
     warning_once=lambda msg, *args, **kwargs: warnings.append((msg, args)),
 )
@@ -139,12 +178,23 @@ def _pkg(name, **attrs):
     return mod
 
 
+if importlib.util.find_spec("numpy") is None:
+    _pkg("numpy")
 _pkg("torch", accelerator=types.SimpleNamespace(current_device_index=lambda: 0))
 _pkg("vllm", envs=envs_obj)
+_pkg("vllm.version", __version__=compat_vllm_version)
 sys.modules["vllm.envs"] = envs_obj
 _pkg("vllm.logger", init_logger=lambda _name: logger)
 _pkg("vllm.platforms", current_platform=_Platform())
+_pkg("vllm.utils", random_uuid=lambda: "uuid")
+_pkg("vllm.utils.math_utils", cdiv=lambda a, b: (a + b - 1) // b)
+_pkg("vllm.utils.numa_utils", _can_auto_bind=lambda *a, **kw: True)
 _pkg("vllm.v1")
+_pkg("vllm.v1.engine")
+_pkg(
+    "vllm.v1.engine.async_llm",
+    AsyncLLM=type("AsyncLLM", (), {"shutdown": lambda self, timeout=None: None}),
+)
 _pkg("vllm.v1.sample")
 _pkg("vllm.v1.sample.ops")
 _pkg("vllm.v1.attention")
@@ -152,6 +202,47 @@ _pkg("vllm.v1.attention.backends")
 _pkg("vllm.v1.worker")
 _pkg("vllm.v1.worker.gpu")
 _pkg("vllm.v1.worker.gpu.sample")
+_pkg("vllm.v1.worker.gpu.block_table", BlockTables=type("BlockTables", (), {}))
+_pkg(
+    "vllm.v1.worker.gpu.input_batch",
+    InputBatch=type("InputBatch", (), {"make_dummy": classmethod(lambda cls, *a, **kw: None)}),
+    InputBuffers=type("InputBuffers", (), {}),
+    set_dummy_context=lambda *a, **kw: None,
+)
+_pkg(
+    "vllm.v1.worker.gpu.model_runner",
+    GPUModelRunner=type(
+        "GPUModelRunner",
+        (),
+        {
+            "prepare_dummy_attn": lambda self, *a, **kw: None,
+            "execute_model": lambda self, *a, **kw: None,
+        },
+    ),
+    dispatch_cg_and_sync_dp=lambda *a, **kw: (None, None),
+)
+
+# Keep vllm_sail/__init__.py, compat, patch, and patch.bugfix completely real;
+# stub only post-bugfix plugin phases so full vLLM is not required here.
+for mod_name in (
+    "vllm_sail.patch.enhancement",
+    "vllm_sail.patch.performance",
+    "vllm_sail.ops",
+    "vllm_sail.registry",
+    "vllm_sail.profiling",
+    "vllm_sail.profiling.layerwise",
+    "vllm_sail.models",
+):
+    stub = _pkg(mod_name)
+    if mod_name == "vllm_sail.registry":
+        stub.register = lambda: None
+    elif mod_name == "vllm_sail.models":
+        stub.register_model = lambda: None
+    elif mod_name in ("vllm_sail.profiling", "vllm_sail.profiling.layerwise"):
+        stub.install = lambda: None
+    parent_name, _, child_name = mod_name.rpartition(".")
+    if parent_name in sys.modules:
+        setattr(sys.modules[parent_name], child_name, stub)
 
 topk_mod = _pkg(
     "vllm.v1.sample.ops.topk_topp_sampler",
@@ -163,9 +254,10 @@ topk_mod = _pkg(
     _flashinfer_jit_unsupported_reason=lambda _cap: None,
 )
 exec(compile(probe_source, "<wheel-vllm-topk_topp_sampler>", "exec"), topk_mod.__dict__)
+original_probe = topk_mod.flashinfer_sampler_supported
 sampler_mod = _pkg(
     "vllm.v1.worker.gpu.sample.sampler",
-    flashinfer_sampler_supported=topk_mod.flashinfer_sampler_supported,
+    flashinfer_sampler_supported=original_probe,
 )
 
 flashinfer_state = {"has_wrapper": False, "backend_imports": 0}
@@ -211,7 +303,23 @@ finder = _BackendFinder()
 sys.meta_path.insert(0, finder)
 
 try:
-    flashinfer_sampler_probe.install()
+    _, platform_ep = _resolve_entry_point(platform_ep_spec)
+    _, general_ep = _resolve_entry_point(general_ep_spec)
+    if platform_ep() != "vllm_sail.platform.PPUPlatform":
+        raise SystemExit(f"Unexpected platform entry-point return value: {platform_ep()!r}")
+    general_ep()
+
+    import vllm_sail.patch as patch_pkg
+
+    if not patch_pkg.installed():
+        raise SystemExit("vllm_sail.patch.install() did not run via general entry point")
+    target_name = "vllm.v1.sample.ops.topk_topp_sampler.flashinfer_sampler_supported"
+    if topk_mod.flashinfer_sampler_supported is original_probe:
+        raise SystemExit("flashinfer_sampler_supported remained unpatched after general entry point")
+    if original_of(topk_mod.flashinfer_sampler_supported, target_name) is not original_probe:
+        raise SystemExit("flashinfer_sampler_supported patch marker did not record upstream original")
+    if not any(record.target == target_name for record in patch_pkg.PATCH_REGISTRY):
+        raise SystemExit(f"PATCH_REGISTRY missing {target_name}")
     assert sampler_mod.flashinfer_sampler_supported is topk_mod.flashinfer_sampler_supported
 
     # 1. Legacy container FlashInfer missing attention wrapper + unset env -> fallback False.
@@ -294,7 +402,7 @@ def _extract_probe_source(vllm_wheel: Path) -> str:
     )
 
 
-def _verify_sail_wheel_metadata(sail_wheel: Path) -> None:
+def _verify_sail_wheel_metadata(sail_wheel: Path) -> tuple[str, str]:
     with zipfile.ZipFile(sail_wheel) as zf:
         names = set(zf.namelist())
         for member in _REQUIRED_SAIL_MEMBERS:
@@ -311,17 +419,19 @@ def _verify_sail_wheel_metadata(sail_wheel: Path) -> None:
         parser = configparser.ConfigParser()
         parser.optionxform = str
         parser.read_string(_read_zip_text(zf, ep_members[0]))
-        if (
-            not parser.has_section("vllm.platform_plugins")
-            or parser.get("vllm.platform_plugins", "ppu", fallback=None)
-            != "vllm_sail:register"
-        ):
+        platform_ep = (
+            parser.get("vllm.platform_plugins", "ppu", fallback=None)
+            if parser.has_section("vllm.platform_plugins")
+            else None
+        )
+        if platform_ep != "vllm_sail:register":
             raise ValueError(f"{sail_wheel} missing vllm.platform_plugins ppu entry")
-        if (
-            not parser.has_section("vllm.general_plugins")
-            or parser.get("vllm.general_plugins", "ppu", fallback=None)
-            != "vllm_sail:register_out_of_tree"
-        ):
+        general_ep = (
+            parser.get("vllm.general_plugins", "ppu", fallback=None)
+            if parser.has_section("vllm.general_plugins")
+            else None
+        )
+        if general_ep != "vllm_sail:register_out_of_tree":
             raise ValueError(f"{sail_wheel} missing vllm.general_plugins ppu entry")
 
         bugfix_init = _read_zip_text(zf, "vllm_sail/patch/bugfix/__init__.py")
@@ -346,6 +456,7 @@ def _verify_sail_wheel_metadata(sail_wheel: Path) -> None:
                 f"{sail_wheel} vllm_sail/patch/bugfix/__init__.py does not call "
                 "flashinfer_sampler_probe.install()"
             )
+        return platform_ep, general_ep
 
 
 def run_build_smoke(
@@ -360,7 +471,7 @@ def run_build_smoke(
         raise FileNotFoundError(f"vLLM SAIL wheel not found: {sail_wheel}")
 
     probe_source = _extract_probe_source(vllm_wheel)
-    _verify_sail_wheel_metadata(sail_wheel)
+    platform_ep_spec, general_ep_spec = _verify_sail_wheel_metadata(sail_wheel)
     repo_root = Path(__file__).resolve().parents[2]
 
     with tempfile.TemporaryDirectory(prefix="ppu-wheel-smoke-") as tmp_dir:
@@ -378,6 +489,8 @@ def run_build_smoke(
                 str(repo_root),
                 probe_source,
                 "1" if skip_compat_check else "0",
+                platform_ep_spec,
+                general_ep_spec,
             ],
             cwd=unpack_dir,
             capture_output=True,

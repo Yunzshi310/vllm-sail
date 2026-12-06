@@ -100,7 +100,12 @@ check_vllm_compatibility(force=True, strict=True)
 vllm_sail.register_out_of_tree()
 from vllm.v1.sample.ops.topk_topp_sampler import flashinfer_sampler_supported
 from vllm.v1.worker.gpu.sample import sampler as v1_sampler
+from vllm_sail.patch import PATCH_REGISTRY
+from vllm_sail.patch.utils import original_of
 
+_probe_target = "vllm.v1.sample.ops.topk_topp_sampler.flashinfer_sampler_supported"
+assert callable(original_of(flashinfer_sampler_supported, _probe_target))
+assert any(record.target == _probe_target for record in PATCH_REGISTRY)
 assert v1_sampler.flashinfer_sampler_supported is flashinfer_sampler_supported
 sampler_supported = flashinfer_sampler_supported()
 assert isinstance(sampler_supported, bool), sampler_supported
