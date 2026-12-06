@@ -7497,14 +7497,22 @@ def install_cpu_fast_check_deps(
                     )
                     return 2 if is_infra else 1
         return 0
-    except subprocess.TimeoutExpired:
-        _write_probe_result(
-            output_json,
-            status="infra_error",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
-            is_public_plugin_interface=True,
-        )
+    except (
+        subprocess.TimeoutExpired,
+        subprocess.SubprocessError,
+        shutil.Error,
+        OSError,
+    ):
+        try:
+            _write_probe_result(
+                output_json,
+                status="infra_error",
+                stage="wheel_build",
+                target_signature="VLLM_TARGET_DEVICE=empty",
+                is_public_plugin_interface=True,
+            )
+        except OSError:
+            pass
         return 2
 
 

@@ -10574,6 +10574,89 @@ exec {sys.executable} "$@"
     infra_payload = json.loads(out_infra.read_text(encoding="utf-8"))
     assert infra_payload["status"] == "infra_error"
 
+    # Staging copytree / temp-dir OSError(28) must return rc=2, emit infra_error JSON,
+    # skip bisection, and publish status=infra_error with should_file_sail_issue=False.
+    state_file.write_text("ok\n", encoding="utf-8")
+    out_copy_infra = tmp_path / "deps-copy-infra.json"
+    with monkeypatch.context() as mp:
+
+        def _fail_copytree(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", str(tmp_path / "stage"))
+
+        mp.setattr(post_merge.shutil, "copytree", _fail_copytree)
+        assert (
+            post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                output_json=out_copy_infra,
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+    copy_infra_payload = json.loads(out_copy_infra.read_text(encoding="utf-8"))
+    assert copy_infra_payload["status"] == "infra_error"
+    assert copy_infra_payload["stage"] == "wheel_build"
+
+    pub_copy_infra = tmp_path / "pub-copy-infra"
+    assert (
+        post_merge.main(
+            [
+                "publish",
+                "--gear",
+                "probe",
+                "--status",
+                "fail",
+                "--sail-sha",
+                _sha(950),
+                "--upstream-sha",
+                _sha(951),
+                "--cpu-status",
+                "fail",
+                "--ppu-status",
+                "skipped",
+                "--ppu-skip-reason",
+                "cpu_fast_check_failed",
+                "--failure-stage",
+                "plugin_registration",
+                "--cpu-result-json",
+                str(out_copy_infra),
+                "--public-dir",
+                str(pub_copy_infra),
+            ]
+        )
+        == 0
+    )
+    pub_copy_sum = json.loads(
+        (pub_copy_infra / "public-summary.json").read_text(encoding="utf-8")
+    )
+    pub_copy_iss = json.loads(
+        (pub_copy_infra / "issue-payload.json").read_text(encoding="utf-8")
+    )
+    assert pub_copy_sum["status"] == "infra_error"
+    assert pub_copy_sum["triage"]["classification"] == "infra_error"
+    assert pub_copy_iss["should_file_sail_issue"] is False
+
+    # Even if TemporaryDirectory AND output_json write both fail on full disk, rc=2 is preserved.
+    with monkeypatch.context() as mp:
+
+        def _fail_tmpdir(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", "/tmp")
+
+        def _fail_write(*_args, **_kwargs):
+            raise OSError(28, "No space left on device", str(tmp_path / "full"))
+
+        mp.setattr(post_merge.tempfile, "TemporaryDirectory", _fail_tmpdir)
+        mp.setattr(post_merge, "_write_probe_result", _fail_write)
+        assert (
+            post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                output_json=tmp_path / "unwritable-dir" / "deps-full.json",
+                python_exe=str(fake_py),
+            )
+            == 2
+        )
+
     # Non-infra ResolutionImpossible in common.txt returns rc=1 and writes status=fail.
     attempt_counter.unlink(missing_ok=True)
     state_file.write_text("resolution_impossible\n", encoding="utf-8")
