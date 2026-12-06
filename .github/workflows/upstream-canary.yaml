@@ -544,11 +544,6 @@ jobs:
             --sail-commit "${GITHUB_SHA}" \
             --vllm-commit "${TARGET_SHA}" >/dev/null
 
-          python3 -m pip install -q --no-deps --force-reinstall \
-            /tmp/post-merge-wheels/vllm/*.whl \
-            /tmp/post-merge-wheels/vllm-sail/*.whl
-          python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/dev.txt
-
           baseline_arg=()
           if [[ -f /tmp/post-merge-route/cursor.json ]]; then
             cp /tmp/post-merge-route/cursor.json /tmp/post-merge-cpu/prev-baseline.json
@@ -556,16 +551,30 @@ jobs:
           fi
 
           set +e
-          python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+          python3 scripts/ci/ppu_upstream_post_merge.py install-cpu-deps \
             --vllm-src /tmp/vllm-src \
             --sail-root "$PWD" \
-            --target-sha "${TARGET_SHA}" \
-            "${baseline_arg[@]}" \
+            --pip-index-url "${SAIL_PIP_INDEX_URL}" \
             --output-json /tmp/post-merge-cpu/cpu-result.json
           rc=$?
+          if [[ "$rc" -eq 0 ]]; then
+            python3 -m pip install -q --no-deps --force-reinstall \
+              /tmp/post-merge-wheels/vllm/*.whl \
+              /tmp/post-merge-wheels/vllm-sail/*.whl
+            rc=$?
+          fi
+          if [[ "$rc" -eq 0 ]]; then
+            python3 scripts/ci/ppu_upstream_post_merge.py cpu-check \
+              --vllm-src /tmp/vllm-src \
+              --sail-root "$PWD" \
+              --target-sha "${TARGET_SHA}" \
+              "${baseline_arg[@]}" \
+              --output-json /tmp/post-merge-cpu/cpu-result.json
+            rc=$?
+          fi
           set -e
 
-          if [[ "$rc" -ne 0 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
+          if [[ "$rc" -ne 0 && "$rc" -ne 2 && ( ( -n "${LAST_GREEN_SHA}" && "${LAST_GREEN_SHA}" != "${TARGET_SHA}" ) || -n "${FALLBACK_GREEN_SHAS}" ) ]]; then
             python3 -m pip install -q --index-url "${SAIL_PIP_INDEX_URL}" -r requirements/build.txt
             SAIL_ROOT="$PWD"
             export SAIL_ROOT

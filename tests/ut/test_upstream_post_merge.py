@@ -10392,3 +10392,409 @@ raise SystemExit(0)
     assert ctrl_sum["checks"]["ppu_smoke"] == "infra_error"
     assert ctrl_cur["last_ppu_status"] == "pass"
     assert ctrl_iss["should_file_sail_issue"] is False
+
+
+def test_canary_cpu_runtime_deps_contract_across_fast_check_bisect_and_repro(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run #47555948513 regression: SDK container CPU checks must install vLLM runtime deps."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    # 1. `install_cpu_fast_check_deps` / CLI `install-cpu-deps`:
+    #    installs sail dev.txt FIRST, then strips torch in a staged copy of vllm_src/requirements
+    #    and installs common.txt without dirtying vllm_src while preserving PIP_CONSTRAINT.
+    vllm_src = tmp_path / "vllm-src"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(vllm_src)], check=True)
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "tools").mkdir(parents=True)
+    (vllm_src / "requirements" / "base-inc.txt").write_text(
+        "torch==99.0.0\nfake-nested-dep==1.0.0\n", encoding="utf-8"
+    )
+    (vllm_src / "requirements" / "common.txt").write_text(
+        "-r base-inc.txt\ntorch==99.0.0\nfake-async-dep==1.0.0\n",
+        encoding="utf-8",
+    )
+    (vllm_src / "tools" / "use_existing_torch.py").write_text(
+        "from pathlib import Path\n"
+        "for p in sorted(Path('requirements').glob('*.txt')):\n"
+        "    kept = [l for l in p.read_text().splitlines() if not l.lstrip().startswith('torch')]\n"
+        "    p.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(vllm_src), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(vllm_src), "commit", "-qm", "init"], check=True, env=git_env
+    )
+
+    sail_root = tmp_path / "sail-root"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text(
+        "pytest\ntransformers>=5.16.1,<5.20.0\n", encoding="utf-8"
+    )
+
+    constraint_file = tmp_path / "image-constraints.txt"
+    constraint_file.write_text("torch==2.13.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(constraint_file))
+    monkeypatch.setenv("SAIL_PIP_INDEX_URL", "https://mirrors.example/simple")
+
+    pip_log = tmp_path / "install-deps-pip.log"
+    state_file = tmp_path / "pip-mode.txt"
+    state_file.write_text("ok\n", encoding="utf-8")
+    attempt_counter = tmp_path / "pip-attempts.txt"
+
+    fake_py = tmp_path / "fake-deps-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  mode="$(tr -d '[:space:]' < "{state_file}")"
+  count_file="{attempt_counter}"
+  cnt=0
+  if [[ -f "$count_file" ]]; then
+    cnt="$(cat "$count_file")"
+  fi
+  cnt=$((cnt + 1))
+  printf '%s' "$cnt" > "$count_file"
+  {sys.executable} - "$@" <<'PY'
+import os, pathlib, sys
+assert os.environ.get("PIP_CONSTRAINT") == "{constraint_file}"
+args = sys.argv[1:]
+for idx, tok in enumerate(args):
+    if tok == "-r" and idx + 1 < len(args):
+        req_path = pathlib.Path(args[idx + 1])
+        text = req_path.read_text(encoding="utf-8")
+        if "torch==" in text:
+            sys.stderr.write("ERROR: torch pin was not stripped before pip install\\n")
+            raise SystemExit(1)
+        inc = req_path.parent / "base-inc.txt"
+        if inc.is_file() and "torch==" in inc.read_text(encoding="utf-8"):
+            sys.stderr.write("ERROR: nested torch pin was not stripped\\n")
+            raise SystemExit(1)
+PY
+  if [[ "$mode" == "transient_503" && "$cnt" -eq 1 ]]; then
+    echo "ERROR: HTTPError: 503 Service Unavailable" >&2
+    exit 1
+  fi
+  if [[ "$mode" == "persistent_enospc" ]]; then
+    echo "ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device" >&2
+    exit 1
+  fi
+  if [[ "$mode" == "resolution_impossible" && "$*" == *"common.txt"* ]]; then
+    echo "ERROR: Cannot install requirements due to conflicting dependencies: ResolutionImpossible" >&2
+    exit 1
+  fi
+  printf '%s\\n' "$*" >> "{pip_log}"
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    out_ok = tmp_path / "deps-ok.json"
+    rc_ok = post_merge.install_cpu_fast_check_deps(
+        vllm_src=vllm_src,
+        sail_root=sail_root,
+        output_json=out_ok,
+        python_exe=str(fake_py),
+    )
+    assert rc_ok == 0
+    assert not out_ok.exists()
+    pip_calls = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(pip_calls) == 2
+    assert str(sail_root / "requirements" / "dev.txt") in pip_calls[0]
+    assert pip_calls[1].endswith("requirements/common.txt")
+    assert str(vllm_src) not in pip_calls[1]
+    assert (
+        subprocess.check_output(
+            ["git", "-C", str(vllm_src), "status", "--porcelain"], text=True
+        ).strip()
+        == ""
+    )
+
+    # CLI subcommand `install-cpu-deps` parses and forwards args cleanly.
+    cli_out = tmp_path / "deps-cli.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "executable", str(fake_py))
+        assert (
+            post_merge.main(
+                [
+                    "install-cpu-deps",
+                    "--vllm-src",
+                    str(vllm_src),
+                    "--sail-root",
+                    str(sail_root),
+                    "--pip-index-url",
+                    "https://mirrors.example/simple",
+                    "--output-json",
+                    str(cli_out),
+                ]
+            )
+            == 0
+        )
+
+    # Transient HTTPError retries and recovers without failing the run.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("transient_503\n", encoding="utf-8")
+    out_retry = tmp_path / "deps-retry.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_retry,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    assert int(attempt_counter.read_text(encoding="utf-8")) == 3
+
+    # Persistent infra failure returns rc=2 and writes status=infra_error.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("persistent_enospc\n", encoding="utf-8")
+    out_infra = tmp_path / "deps-infra.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_infra,
+            python_exe=str(fake_py),
+        )
+        == 2
+    )
+    infra_payload = json.loads(out_infra.read_text(encoding="utf-8"))
+    assert infra_payload["status"] == "infra_error"
+
+    # Non-infra ResolutionImpossible in common.txt returns rc=1 and writes status=fail.
+    attempt_counter.unlink(missing_ok=True)
+    state_file.write_text("resolution_impossible\n", encoding="utf-8")
+    out_fail = tmp_path / "deps-fail.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            output_json=out_fail,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    fail_payload = json.loads(out_fail.read_text(encoding="utf-8"))
+    assert fail_payload["status"] == "fail"
+    assert fail_payload["stage"] == "wheel_build"
+    assert fail_payload["is_public_plugin_interface"] is True
+
+    # 2. `run_cpu_bisect_probe` must install BOTH `requirements/common.txt` and
+    #    `requirements/build/cuda.txt` after `use_existing_torch.py`.
+    bisect_repo = tmp_path / "bisect-vllm"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements" / "build").mkdir(parents=True)
+    (bisect_repo / "tools").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "torch==2.13.0\nfake-async-dep==1.0.0\n", encoding="utf-8"
+    )
+    (bisect_repo / "requirements" / "build" / "cuda.txt").write_text(
+        "torch==2.13.0\nninja\n", encoding="utf-8"
+    )
+    (bisect_repo / "tools" / "use_existing_torch.py").write_text(
+        "from pathlib import Path\n"
+        "for rel in ('requirements/common.txt', 'requirements/build/cuda.txt'):\n"
+        "    p = Path(rel)\n"
+        "    kept = [l for l in p.read_text().splitlines() if not l.lstrip().startswith('torch')]\n"
+        "    p.write_text('\\n'.join(kept) + '\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "good"],
+        check=True,
+        env=git_env,
+    )
+    good_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "torch==2.13.0\nbroken-common-dep==0.0.1\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "bad-common"],
+        check=True,
+        env=git_env,
+    )
+    bad_common_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    bisect_pip_log = tmp_path / "bisect-pip.log"
+    fake_bisect_py = tmp_path / "fake-bisect-py.sh"
+    fake_bisect_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  {sys.executable} - "$@" <<'PY'
+import pathlib, sys
+args = sys.argv[1:]
+for idx, tok in enumerate(args):
+    if tok == "-r" and idx + 1 < len(args):
+        text = pathlib.Path(args[idx + 1]).read_text(encoding="utf-8")
+        if "torch==" in text or "broken-common-dep==" in text:
+            sys.stderr.write("ERROR: Cannot install requirements due to conflicting dependencies: ResolutionImpossible\\n")
+            raise SystemExit(1)
+PY
+  printf '%s\\n' "$*" >> "{bisect_pip_log}"
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_bisect_py.chmod(0o755)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            post_merge,
+            "run_sdk_cpu_fast_check",
+            lambda **kw: (
+                Path(kw["output_json"]).write_text(
+                    json.dumps(
+                        {
+                            "status": "pass",
+                            "stage": "none",
+                            "target_signature": "none",
+                            "is_public_plugin_interface": False,
+                        }
+                    ),
+                    encoding="utf-8",
+                ),
+                0,
+            )[1],
+        )
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=good_sha,
+                verified_pin=good_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=tmp_path / "bisect-good.json",
+                python_exe=str(fake_bisect_py),
+            )
+            == 0
+        )
+        bisect_calls = bisect_pip_log.read_text(encoding="utf-8").splitlines()
+        assert any("requirements/common.txt" in c for c in bisect_calls)
+        assert any("requirements/build/cuda.txt" in c for c in bisect_calls)
+
+        bad_common_out = tmp_path / "bisect-bad-common.json"
+        assert (
+            post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=bad_common_sha,
+                verified_pin=good_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=bad_common_out,
+                python_exe=str(fake_bisect_py),
+            )
+            == 1
+        )
+        bad_common_data = json.loads(bad_common_out.read_text(encoding="utf-8"))
+        assert bad_common_data["status"] == "fail"
+        assert bad_common_data["stage"] == "wheel_build"
+
+    # 3. `_execute_vllm_worktree_build`: installs `requirements/common.txt` when
+    #    index URL is configured (both `stub_plugin_cpu` and `cpu_empty_build`),
+    #    and leaves offline behavior unchanged when index URL is unset.
+    repro_calls: list[list[str]] = []
+
+    def _fake_repro_run(cmd, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        repro_calls.append(cmd_list)
+        if (
+            cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+            and cmd_list[4] == "add"
+        ):
+            wt = Path(cmd_list[7])
+            (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+            (wt / "requirements" / "common.txt").write_text(
+                "fake-async-dep==1.0.0\n", encoding="utf-8"
+            )
+            (wt / "requirements" / "build" / "cuda.txt").write_text(
+                "ninja\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(post_merge.subprocess, "run", _fake_repro_run)
+        stub_site, check_script = post_merge.materialize_stub_plugin(
+            "load_general_plugins", tmp_path / "repro-work"
+        )
+        repro_calls.clear()
+        rc_stub, *_ = post_merge._execute_vllm_worktree_build(
+            vllm_repo=bisect_repo,
+            sha=good_sha,
+            workdir=tmp_path / "repro-stub",
+            step_tag="stub",
+            mode="stub_plugin_cpu",
+            base_env={"SAIL_PIP_INDEX_URL": "https://mirrors.example/simple"},
+            stub_site=stub_site,
+            check_script=check_script,
+            python_exe=sys.executable,
+            timeout_sec=60,
+        )
+        assert rc_stub == 0
+        assert any(
+            "pip" in c and any("requirements/common.txt" in arg for arg in c)
+            for c in repro_calls
+        )
+
+        repro_calls.clear()
+        rc_offline, *_ = post_merge._execute_vllm_worktree_build(
+            vllm_repo=bisect_repo,
+            sha=good_sha,
+            workdir=tmp_path / "repro-offline",
+            step_tag="offline",
+            mode="stub_plugin_cpu",
+            base_env={},
+            stub_site=stub_site,
+            check_script=check_script,
+            python_exe=sys.executable,
+            timeout_sec=60,
+        )
+        assert rc_offline == 0
+        assert not any(
+            "pip" in c and any("requirements/common.txt" in arg for arg in c)
+            for c in repro_calls
+        )
+
+    # 4. `upstream-canary.yaml` `cpu-fast-check` wiring contract.
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    cpu_step = next(
+        s["run"]
+        for s in wf["jobs"]["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    assert "ppu_upstream_post_merge.py install-cpu-deps" in cpu_step
+    assert 'if [[ "$rc" -eq 0 ]]; then' in cpu_step
+    assert 'if [[ "$rc" -ne 0 && "$rc" -ne 2' in cpu_step
+    assert cpu_step.index("install-cpu-deps") < cpu_step.index(
+        "/tmp/post-merge-wheels/vllm/*.whl"
+    )
+    assert cpu_step.index("/tmp/post-merge-wheels/vllm/*.whl") < cpu_step.index(
+        "ppu_upstream_post_merge.py cpu-check"
+    )

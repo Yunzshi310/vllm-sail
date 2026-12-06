@@ -4530,6 +4530,43 @@ def _read_rust_toolchain_channel(wt_dir: Path) -> str:
     return m.group(1).strip() if m else ""
 
 
+_PIP_RETRY_BASE_S = 1.0
+
+
+def _run_pip_install_with_retry(
+    cmd: Sequence[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_sec: int,
+    max_attempts: int = 3,
+    retry_base_s: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run ``pip install`` with bounded exponential backoff on transient infra failures."""
+    base_delay = _PIP_RETRY_BASE_S if retry_base_s is None else retry_base_s
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        proc = subprocess.run(
+            list(cmd),
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        last_proc = proc
+        if proc.returncode == 0:
+            return proc
+        if attempt >= max(1, max_attempts) or not _is_infra_process_failure(
+            proc.returncode, proc.stderr, proc.stdout
+        ):
+            return proc
+        if base_delay > 0:
+            time.sleep(base_delay * (2 ** (attempt - 1)))
+    assert last_proc is not None
+    return last_proc
+
+
 def _execute_vllm_worktree_build(
     *,
     vllm_repo: Path,
@@ -4621,13 +4658,47 @@ def _execute_vllm_worktree_build(
                     "VLLM_TARGET_DEVICE=empty",
                 )
 
+        cand_common_req = wt_dir / "requirements" / "common.txt"
         cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
         eff_idx = (
             run_env.get("SAIL_PIP_INDEX_URL", "").strip()
             or run_env.get("PIP_INDEX_URL", "").strip()
         )
+        if cand_common_req.is_file() and eff_idx:
+            common_proc = _run_pip_install_with_retry(
+                [
+                    python_exe,
+                    "-m",
+                    "pip",
+                    "install",
+                    "-q",
+                    "--index-url",
+                    eff_idx,
+                    "-r",
+                    str(cand_common_req),
+                ],
+                cwd=str(wt_dir),
+                env=run_env,
+                timeout_sec=timeout_sec,
+            )
+            if common_proc.returncode != 0:
+                phase, src, is_infra = _classify_install_failure(
+                    common_proc.returncode,
+                    common_proc.stderr,
+                    common_proc.stdout,
+                    mode=mode,
+                )
+                return (
+                    common_proc.returncode,
+                    phase,
+                    src,
+                    False,
+                    is_infra,
+                    "VLLM_TARGET_DEVICE=empty",
+                )
+
         if mode == "cpu_empty_build" and cand_cuda_req.is_file() and eff_idx:
-            req_proc = subprocess.run(
+            req_proc = _run_pip_install_with_retry(
                 [
                     python_exe,
                     "-m",
@@ -4641,9 +4712,7 @@ def _execute_vllm_worktree_build(
                 ],
                 cwd=str(wt_dir),
                 env=run_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
+                timeout_sec=timeout_sec,
             )
             if req_proc.returncode != 0:
                 phase, src, is_infra = _classify_install_failure(
@@ -7332,6 +7401,113 @@ def _write_probe_result(
     output_json.write_text(text, encoding="utf-8")
 
 
+def install_cpu_fast_check_deps(
+    *,
+    vllm_src: Path,
+    sail_root: Path,
+    pip_index_url: str = "",
+    output_json: Path,
+    python_exe: str | None = None,
+    timeout_sec: int = 900,
+) -> int:
+    """Install SAIL dev tools and stripped upstream vLLM runtime dependencies for SDK CPU checks."""
+    py_exe = python_exe or sys.executable
+    base_env = {
+        k: v for k, v in os.environ.items() if k not in _CLEAN_BUILD_ENV_DROP_KEYS
+    }
+    eff_idx = (
+        pip_index_url.strip()
+        or base_env.get("SAIL_PIP_INDEX_URL", "").strip()
+        or base_env.get("PIP_INDEX_URL", "").strip()
+    )
+
+    try:
+        sail_dev_req = sail_root / "requirements" / "dev.txt"
+        if sail_dev_req.is_file():
+            dev_cmd = [py_exe, "-m", "pip", "install", "-q"]
+            if eff_idx:
+                dev_cmd.extend(["--index-url", eff_idx])
+            dev_cmd.extend(["-r", str(sail_dev_req)])
+            dev_proc = _run_pip_install_with_retry(
+                dev_cmd,
+                cwd=str(sail_root),
+                env=base_env,
+                timeout_sec=timeout_sec,
+            )
+            if dev_proc.returncode != 0:
+                _write_probe_result(
+                    output_json,
+                    status="infra_error",
+                    stage="plugin_registration",
+                    target_signature="none",
+                    is_public_plugin_interface=False,
+                )
+                return 2
+
+        vllm_reqs_dir = vllm_src / "requirements"
+        vllm_common_req = vllm_reqs_dir / "common.txt"
+        if vllm_common_req.is_file():
+            with tempfile.TemporaryDirectory(prefix="cpu-common-reqs-") as td:
+                stage_dir = Path(td)
+                shutil.copytree(vllm_reqs_dir, stage_dir / "requirements")
+                use_torch = vllm_src / "tools" / "use_existing_torch.py"
+                if use_torch.is_file():
+                    torch_proc = subprocess.run(
+                        [py_exe, str(use_torch.resolve())],
+                        cwd=str(stage_dir),
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    if torch_proc.returncode != 0:
+                        is_infra = _is_infra_process_failure(
+                            torch_proc.returncode, torch_proc.stderr, torch_proc.stdout
+                        )
+                        _write_probe_result(
+                            output_json,
+                            status="infra_error" if is_infra else "fail",
+                            stage="wheel_build",
+                            target_signature="VLLM_TARGET_DEVICE=empty",
+                            is_public_plugin_interface=True,
+                        )
+                        return 2 if is_infra else 1
+
+                staged_common = stage_dir / "requirements" / "common.txt"
+                common_cmd = [py_exe, "-m", "pip", "install", "-q"]
+                if eff_idx:
+                    common_cmd.extend(["--index-url", eff_idx])
+                common_cmd.extend(["-r", str(staged_common)])
+                common_proc = _run_pip_install_with_retry(
+                    common_cmd,
+                    cwd=str(stage_dir),
+                    env=base_env,
+                    timeout_sec=timeout_sec,
+                )
+                if common_proc.returncode != 0:
+                    is_infra = _is_infra_process_failure(
+                        common_proc.returncode, common_proc.stderr, common_proc.stdout
+                    )
+                    _write_probe_result(
+                        output_json,
+                        status="infra_error" if is_infra else "fail",
+                        stage="wheel_build",
+                        target_signature="VLLM_TARGET_DEVICE=empty",
+                        is_public_plugin_interface=True,
+                    )
+                    return 2 if is_infra else 1
+        return 0
+    except subprocess.TimeoutExpired:
+        _write_probe_result(
+            output_json,
+            status="infra_error",
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+            is_public_plugin_interface=True,
+        )
+        return 2
+
+
 def run_cpu_bisect_probe(
     *,
     vllm_repo: Path,
@@ -7407,24 +7583,25 @@ def run_cpu_bisect_probe(
                     )
                     return 2 if is_infra else 1
 
+            cand_common_req = wt_dir / "requirements" / "common.txt"
             cand_cuda_req = wt_dir / "requirements" / "build" / "cuda.txt"
             eff_idx = (
                 pip_index_url.strip()
                 or base_env.get("SAIL_PIP_INDEX_URL", "").strip()
                 or base_env.get("PIP_INDEX_URL", "").strip()
             )
-            if cand_cuda_req.is_file():
+            for req_file in (cand_common_req, cand_cuda_req):
+                if not req_file.is_file():
+                    continue
                 req_cmd = [python_exe, "-m", "pip", "install", "-q"]
                 if eff_idx:
                     req_cmd.extend(["--index-url", eff_idx])
-                req_cmd.extend(["-r", str(cand_cuda_req)])
-                req_proc = subprocess.run(
+                req_cmd.extend(["-r", str(req_file)])
+                req_proc = _run_pip_install_with_retry(
                     req_cmd,
                     cwd=str(wt_dir),
                     env=base_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
+                    timeout_sec=timeout_sec,
                 )
                 if req_proc.returncode != 0:
                     is_infra = _is_infra_process_failure(
@@ -8243,6 +8420,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_cpu.add_argument("--previous-baseline", type=Path, default=None)
     p_cpu.add_argument("--output-json", type=Path, required=True)
 
+    p_cpu_deps = sub.add_parser("install-cpu-deps")
+    p_cpu_deps.add_argument("--vllm-src", type=Path, required=True)
+    p_cpu_deps.add_argument("--sail-root", type=Path, default=REPO_ROOT)
+    p_cpu_deps.add_argument("--pip-index-url", default="")
+    p_cpu_deps.add_argument("--output-json", type=Path, required=True)
+    p_cpu_deps.add_argument("--timeout-sec", type=int, default=900)
+
     p_sbt = sub.add_parser("source-build-triage")
     p_sbt.add_argument("--vllm-repo", type=Path, required=True)
     p_sbt.add_argument("--sail-root", type=Path, default=REPO_ROOT)
@@ -8510,6 +8694,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
             output_json=args.output_json,
+        )
+
+    if args.command == "install-cpu-deps":
+        return install_cpu_fast_check_deps(
+            vllm_src=args.vllm_src,
+            sail_root=args.sail_root,
+            pip_index_url=args.pip_index_url,
+            output_json=args.output_json,
+            python_exe=sys.executable,
+            timeout_sec=args.timeout_sec,
         )
 
     if args.command == "source-build-triage":
