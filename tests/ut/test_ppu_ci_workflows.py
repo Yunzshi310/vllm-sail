@@ -6425,3 +6425,39 @@ def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
         "wheels",
     ):
         assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
+
+    # Failure counterexample: wheels mask must be emitted BEFORE mkdir -p "$wheels"
+    # so a mkdir failure cannot leak the unmasked private directory path to stderr.
+    blocked_ws = tmp_path / "blocked-workspace"
+    blocked_ws.mkdir()
+    blocked_wheels = blocked_ws / ".ppu-recipe-wheels-91234-2"
+    blocked_wheels.write_text("file blocking mkdir -p", encoding="utf-8")
+    gh_out_fail = tmp_path / "github-output-fail"
+    gh_out_fail.write_text("", encoding="utf-8")
+    fail_res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", runtime["run"]],
+        env={
+            **os.environ,
+            "GITHUB_WORKSPACE": str(blocked_ws),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(gh_out_fail),
+            "GITHUB_RUN_ID": "91234",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "BUILD_RUN_ID": "91234",
+            "PR_MODE": "false",
+            "SKIP_WHEEL_BUILD": "false",
+            "READY_EPOCH": "0",
+            "TMPDIR": str(runner_tmp),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    fail_masked = {
+        line.removeprefix("::add-mask::")
+        for line in fail_res.stdout.splitlines()
+        if line.startswith("::add-mask::")
+    }
+    assert str(blocked_wheels) in fail_masked
+    assert str(blocked_wheels) in fail_res.stderr
