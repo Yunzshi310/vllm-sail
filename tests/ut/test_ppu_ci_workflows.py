@@ -6375,3 +6375,53 @@ def test_nightly_image_repo_neutralization_and_skipped_worker_retention(tmp_path
         )
         is True
     )
+
+
+def test_nightly_recipe_runtime_step_masks_all_private_directories(tmp_path):
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    runtime = next(s for s in steps if s.get("id") == "runtime")
+    ws = tmp_path / "workspace"
+    runner_tmp = tmp_path / "runner-temp"
+    gh_out = tmp_path / "github-output"
+    ws.mkdir()
+    runner_tmp.mkdir()
+    gh_out.write_text("", encoding="utf-8")
+    res = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", runtime["run"]],
+        env={
+            **os.environ,
+            "GITHUB_WORKSPACE": str(ws),
+            "RUNNER_TEMP": str(runner_tmp),
+            "GITHUB_OUTPUT": str(gh_out),
+            "GITHUB_RUN_ID": "91234",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "BUILD_RUN_ID": "91234",
+            "PR_MODE": "false",
+            "SKIP_WHEEL_BUILD": "false",
+            "READY_EPOCH": "0",
+            "TMPDIR": str(runner_tmp),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    outputs = dict(
+        line.split("=", 1)
+        for line in gh_out.read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    )
+    masked = {
+        line.removeprefix("::add-mask::")
+        for line in res.stdout.splitlines()
+        if line.startswith("::add-mask::")
+    }
+    for key in (
+        "log_dir",
+        "art_nonce",
+        "artifacts",
+        "public",
+        "source",
+        "trusted",
+        "wheels",
+    ):
+        assert outputs[key] in masked, f"missing ::add-mask:: for {key}"
