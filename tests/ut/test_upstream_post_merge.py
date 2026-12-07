@@ -10875,9 +10875,394 @@ exec {sys.executable} "$@"
     assert "ppu_upstream_post_merge.py install-cpu-deps" in cpu_step
     assert 'if [[ "$rc" -eq 0 ]]; then' in cpu_step
     assert 'if [[ "$rc" -ne 0 && "$rc" -ne 2' in cpu_step
+    assert "-f /tmp/post-merge-cpu/cpu-result.json" in cpu_step
+    assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in cpu_step
     assert cpu_step.index("install-cpu-deps") < cpu_step.index(
         "/tmp/post-merge-wheels/vllm/*.whl"
     )
     assert cpu_step.index("/tmp/post-merge-wheels/vllm/*.whl") < cpu_step.index(
         "ppu_upstream_post_merge.py cpu-check"
     )
+
+
+def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unsatisfiable pip version ranges fail fast as candidate errors and CPU bisect installs SAIL wheel."""
+    import yaml
+
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0)
+
+    # 1. `_is_infra_process_failure`: distinguish non-empty index candidates vs missing package/infra.
+    unsat_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "numpy<2,>=2 (from versions: 1.26.4, 2.2.6)\n"
+        "ERROR: No matching distribution found for numpy<2,>=2\n"
+    )
+    none_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "ghostpkg==9.9.9 (from versions: none)\n"
+        "ERROR: No matching distribution found for ghostpkg==9.9.9\n"
+    )
+    omitted_versions_msg = (
+        "ERROR: Could not find a version that satisfies the requirement "
+        "ghostpkg==9.9.9\n"
+    )
+    mixed_timeout_msg = (
+        "WARNING: Retrying (Retry(total=4)) after connection broken by 'ReadTimeoutError': /simple/numpy/\n"
+        "ERROR: Could not find a version that satisfies the requirement "
+        "numpy<2,>=2 (from versions: 1.26.4)\n"
+    )
+    assert post_merge._is_infra_process_failure(1, unsat_msg, "") is False
+    assert post_merge._is_infra_process_failure(1, none_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, omitted_versions_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, mixed_timeout_msg, "") is True
+
+    # 2. End-to-end classification through `install_cpu_fast_check_deps` and `run_cpu_bisect_probe`.
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    vllm_src = tmp_path / "vllm-range-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text(
+        "numpy<2,>=2\n", encoding="utf-8"
+    )
+    sail_root = tmp_path / "sail-range"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+
+    pip_cases = [
+        ("unsat_nonempty", unsat_msg, 1, "fail", 1),
+        ("none_versions", none_msg, 2, "infra_error", 3),
+        ("omitted_versions", omitted_versions_msg, 2, "infra_error", 3),
+        ("mixed_timeout", mixed_timeout_msg, 2, "infra_error", 3),
+    ]
+    for label, err_txt, exp_rc, exp_status, exp_common_attempts in pip_cases:
+        common_attempts = 0
+
+        def _fake_pip_case(cmd, *, _err=err_txt, **kwargs):
+            nonlocal common_attempts
+            cmd_list = [str(c) for c in cmd]
+            if "common.txt" in " ".join(cmd_list):
+                common_attempts += 1
+                return subprocess.CompletedProcess(cmd_list, 1, "", _err)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        out_json = tmp_path / f"deps-{label}.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(post_merge.subprocess, "run", _fake_pip_case)
+            rc = post_merge.install_cpu_fast_check_deps(
+                vllm_src=vllm_src,
+                sail_root=sail_root,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=out_json,
+                python_exe=sys.executable,
+            )
+        assert rc == exp_rc, label
+        assert common_attempts == exp_common_attempts, label
+        assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == exp_status
+
+    bisect_repo = tmp_path / "bisect-range-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements" / "build").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy<2,>=2\n", encoding="utf-8"
+    )
+    (bisect_repo / "requirements" / "build" / "cuda.txt").write_text(
+        "ninja\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "cand"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    for label, err_txt, exp_rc, exp_status, exp_common_attempts in pip_cases:
+        common_attempts = 0
+
+        def _fake_bisect_pip(cmd, *, _err=err_txt, **kwargs):
+            nonlocal common_attempts
+            cmd_list = [str(c) for c in cmd]
+            if (
+                cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+                and cmd_list[4] == "add"
+            ):
+                wt = Path(cmd_list[7])
+                (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+                (wt / "requirements" / "common.txt").write_text(
+                    "numpy<2,>=2\n", encoding="utf-8"
+                )
+                return subprocess.CompletedProcess(cmd_list, 0, "", "")
+            if "pip" in cmd_list and "common.txt" in " ".join(cmd_list):
+                common_attempts += 1
+                return subprocess.CompletedProcess(cmd_list, 1, "", _err)
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+        out_json = tmp_path / f"bisect-{label}.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(post_merge.subprocess, "run", _fake_bisect_pip)
+            rc = post_merge.run_cpu_bisect_probe(
+                vllm_repo=bisect_repo,
+                sail_root=sail_root,
+                candidate_sha=cand_sha,
+                verified_pin=cand_sha,
+                pip_index_url="https://mirrors.example/simple",
+                output_json=out_json,
+                python_exe=sys.executable,
+            )
+        assert rc == exp_rc, label
+        assert common_attempts == exp_common_attempts, label
+        assert json.loads(out_json.read_text(encoding="utf-8"))["status"] == exp_status
+
+    # 3. `run_cpu_bisect_probe` & CLI `cpu-bisect-probe` with `--sail-wheels-dir`.
+    sail_wheels = tmp_path / "sail-wheels"
+    sail_wheels.mkdir()
+    sail_whl = sail_wheels / "vllm_sail-0.1.0-py3-none-any.whl"
+    sail_whl.write_text("dummy-wheel", encoding="utf-8")
+    pin_file = tmp_path / "pin.commit"
+    pin_file.write_text(cand_sha + "\n", encoding="utf-8")
+
+    observed_cmds: list[list[str]] = []
+    check_calls: list[Path] = []
+
+    def _fake_probe_exec(cmd, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        observed_cmds.append(cmd_list)
+        if (
+            cmd_list[:4] == ["git", "-C", str(bisect_repo), "worktree"]
+            and cmd_list[4] == "add"
+        ):
+            wt = Path(cmd_list[7])
+            (wt / "requirements" / "build").mkdir(parents=True, exist_ok=True)
+            (wt / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
+            (wt / "requirements" / "build" / "cuda.txt").write_text(
+                "ninja\n", encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd_list, 0, "", "")
+        return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+    def _fake_cpu_fast_check(**kw):
+        check_calls.append(Path(kw["vllm_src"]))
+        Path(kw["output_json"]).write_text(
+            json.dumps(
+                {
+                    "status": "pass",
+                    "stage": "none",
+                    "target_signature": "none",
+                    "is_public_plugin_interface": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(post_merge.subprocess, "run", _fake_probe_exec)
+        mp.setattr(post_merge, "run_sdk_cpu_fast_check", _fake_cpu_fast_check)
+        cli_out = tmp_path / "cli-sail-wheel.json"
+        rc_cli = post_merge.main(
+            [
+                "cpu-bisect-probe",
+                "--vllm-repo",
+                str(bisect_repo),
+                "--sail-root",
+                str(sail_root),
+                "--sail-wheels-dir",
+                str(sail_wheels),
+                "--candidate-sha",
+                cand_sha,
+                "--verified-pin-file",
+                str(pin_file),
+                "--pip-index-url",
+                "https://mirrors.example/simple",
+                "--output-json",
+                str(cli_out),
+            ]
+        )
+        assert rc_cli == 0
+        assert len(check_calls) == 1
+        pip_cmds = [c for c in observed_cmds if "pip" in c]
+        vllm_idx = next(i for i, c in enumerate(pip_cmds) if "." in c)
+        sail_idx = next(i for i, c in enumerate(pip_cmds) if str(sail_whl) in c)
+        assert vllm_idx < sail_idx
+        assert "--no-deps" in pip_cmds[sail_idx]
+        assert "--force-reinstall" in pip_cmds[sail_idx]
+
+        # Empty sail-wheels-dir -> infra_error (rc=2) without calling cpu check.
+        empty_wheels = tmp_path / "empty-sail-wheels"
+        empty_wheels.mkdir()
+        empty_out = tmp_path / "empty-sail-wheel.json"
+        check_calls.clear()
+        rc_empty = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            sail_wheels_dir=empty_wheels,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=empty_out,
+            python_exe=sys.executable,
+        )
+        assert rc_empty == 2
+        assert not check_calls
+        assert (
+            json.loads(empty_out.read_text(encoding="utf-8"))["status"] == "infra_error"
+        )
+
+        # Failed sail wheel pip install -> infra_error (rc=2) without calling cpu check.
+        def _fail_sail_install(cmd, **kwargs):
+            cmd_list = [str(c) for c in cmd]
+            if str(sail_whl) in cmd_list:
+                return subprocess.CompletedProcess(
+                    cmd_list, 1, "", "wheel unpack error"
+                )
+            return _fake_probe_exec(cmd, **kwargs)
+
+        mp.setattr(post_merge.subprocess, "run", _fail_sail_install)
+        fail_out = tmp_path / "fail-sail-wheel.json"
+        check_calls.clear()
+        rc_fail = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            sail_wheels_dir=sail_wheels,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=fail_out,
+            python_exe=sys.executable,
+        )
+        assert rc_fail == 2
+        assert not check_calls
+        assert (
+            json.loads(fail_out.read_text(encoding="utf-8"))["status"] == "infra_error"
+        )
+
+    # 4. Replay the extracted `upstream-canary.yaml` `cpu-fast-check` bash branch logic.
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/upstream-canary.yaml").read_text(
+            encoding="utf-8"
+        )
+    )
+    cpu_step = next(
+        s["run"]
+        for s in wf["jobs"]["cpu-fast-check"]["steps"]
+        if s.get("id") == "check"
+    )
+    start_idx = cpu_step.index("set +e\n")
+    end_idx = cpu_step.index('\nexit "$rc"') + len('\nexit "$rc"')
+    branch_snippet = cpu_step[start_idx:end_idx]
+
+    replay_root = tmp_path / "bash-replay"
+    cpu_dir = replay_root / "cpu"
+    whl_dir = replay_root / "wheels"
+    (whl_dir / "vllm").mkdir(parents=True)
+    (whl_dir / "vllm-sail").mkdir(parents=True)
+    (whl_dir / "vllm" / "vllm-0.1.0-py3-none-any.whl").write_text("x", encoding="utf-8")
+    (whl_dir / "vllm-sail" / "vllm_sail-0.1.0-py3-none-any.whl").write_text(
+        "y", encoding="utf-8"
+    )
+    req_build = replay_root / "requirements"
+    req_build.mkdir(parents=True)
+    (req_build / "build.txt").write_text("pytest\n", encoding="utf-8")
+
+    # Preserve `--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail` in probe_cmd while redirecting
+    # live paths in bash to `tmp_path` so real execution writes only inside `tmp_path`.
+    rewritten_snippet = (
+        branch_snippet.replace("/tmp/post-merge-cpu", str(cpu_dir))
+        .replace("/tmp/post-merge-wheels/vllm/", f"{whl_dir}/vllm/")
+        .replace(
+            "  /tmp/post-merge-wheels/vllm-sail/*.whl",
+            f"  {whl_dir}/vllm-sail/*.whl",
+        )
+    )
+
+    shim_bin = replay_root / "bin"
+    shim_bin.mkdir()
+    py_shim = shim_bin / "python3"
+    py_shim.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+
+log_path = pathlib.Path(os.environ["REPLAY_LOG"])
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+
+mode = os.environ["REPLAY_MODE"]
+if args and args[0] == "-":
+    exec(compile(sys.stdin.read(), "<stdin>", "exec"))
+if "install-cpu-deps" in args:
+    out = pathlib.Path(args[args.index("--output-json") + 1])
+    if mode == "deps_fail":
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({{"status": "fail", "stage": "wheel_build"}}), encoding="utf-8")
+        raise SystemExit(1)
+    raise SystemExit(0)
+if args[:2] == ["-m", "pip"] and any("vllm-0.1.0" in a for a in args):
+    raise SystemExit(1 if mode == "wheel_fail" else 0)
+if "cpu-check" in args:
+    out = pathlib.Path(args[args.index("--output-json") + 1])
+    out.write_text(json.dumps({{"status": "fail", "stage": "plugin_registration"}}), encoding="utf-8")
+    raise SystemExit(1)
+raise SystemExit(0)
+""",
+        encoding="utf-8",
+    )
+    py_shim.chmod(0o755)
+
+    for mode_name, exp_rc, exp_bisect, exp_cpu_check in (
+        ("wheel_fail", 2, False, False),
+        ("deps_fail", 1, True, False),
+    ):
+        for p in cpu_dir.glob("*.json"):
+            p.unlink()
+        cpu_dir.mkdir(parents=True, exist_ok=True)
+        rlog = replay_root / f"replay-{mode_name}.jsonl"
+        rlog.unlink(missing_ok=True)
+        env_replay = {
+            **os.environ,
+            "PATH": f"{shim_bin}:{os.environ.get('PATH', '')}",
+            "REPLAY_LOG": str(rlog),
+            "REPLAY_MODE": mode_name,
+            "SAIL_PIP_INDEX_URL": "https://mirrors.example/simple",
+            "TARGET_SHA": "b" * 40,
+            "LAST_GREEN_SHA": "a" * 40,
+            "FALLBACK_GREEN_SHAS": "",
+            "RC_TAG": "",
+            "control_sha": "a" * 40,
+        }
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -euo pipefail\nbaseline_arg=()\ncursor_arg=(--cursor-file dummy)\n"
+                + rewritten_snippet,
+            ],
+            cwd=str(replay_root),
+            env=env_replay,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == exp_rc, (mode_name, proc.stderr, proc.stdout)
+        calls = [json.loads(ln) for ln in rlog.read_text(encoding="utf-8").splitlines()]
+        assert any("cpu-check" in c for c in calls) is exp_cpu_check
+        bisect_calls = [c for c in calls if "bisect" in c]
+        assert bool(bisect_calls) is exp_bisect
+        if exp_bisect:
+            probe_cmd_val = bisect_calls[0][bisect_calls[0].index("--probe-cmd") + 1]
+            assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in probe_cmd_val
+        if mode_name == "wheel_fail":
+            res_meta = json.loads(
+                (cpu_dir / "cpu-result.json").read_text(encoding="utf-8")
+            )
+            assert res_meta["status"] == "infra_error"
+            assert res_meta["stage"] == "wheel_build"

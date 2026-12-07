@@ -160,10 +160,15 @@ _INSTALL_INFRA_ERROR_RE = re.compile(
     r"|connectionerror|connectionreseterror|connectionrefusederror"
     r"|readtimeouterror|connecttimeouterror|newconnectionerror|maxretryerror|timed out"
     r"|sslerror|proxyerror|failed to establish a new connection|urlopen error"
-    r"|could not find a version that satisfies"
     r"|no module named ['\"]?pip['\"]?|command not found"
     r"|\bkilled\b|\bsigkill\b"
     r")"
+)
+_PIP_NO_SATISFYING_VERSION_RE = re.compile(
+    r"(?i)could not find a version that satisfies[^\n]*"
+)
+_PIP_NON_EMPTY_FROM_VERSIONS_RE = re.compile(
+    r"(?i)\(from versions:\s*(?!none\s*\))[^)\s][^)]*\)"
 )
 _PIP_INTERNAL_TRACEBACK_RE = re.compile(
     r"(?i)(?:"
@@ -4080,7 +4085,12 @@ def _is_infra_process_failure(
     combined = f"{stderr}\n{stdout}"
     if _INSTALL_INFRA_ERROR_RE.search(combined) is not None:
         return True
-    return _PIP_INTERNAL_TRACEBACK_RE.search(combined) is not None
+    if _PIP_INTERNAL_TRACEBACK_RE.search(combined) is not None:
+        return True
+    for m in _PIP_NO_SATISFYING_VERSION_RE.finditer(combined):
+        if _PIP_NON_EMPTY_FROM_VERSIONS_RE.search(m.group(0)) is None:
+            return True
+    return False
 
 
 def _strip_pip_wrapper_lines(text: str) -> str:
@@ -7522,13 +7532,15 @@ def run_cpu_bisect_probe(
     sail_root: Path,
     candidate_sha: str,
     verified_pin: str,
+    sail_wheels_dir: Path | None = None,
     previous_baseline: Path | None = None,
     pip_index_url: str = "",
     output_json: Path,
-    python_exe: str = sys.executable,
+    python_exe: str | None = None,
     timeout_sec: int = 900,
 ) -> int:
     """Install and run SDK CPU fast check for ``candidate_sha`` in an isolated worktree."""
+    py_exe = python_exe or sys.executable
     cand = _require_sha1(candidate_sha, "candidate_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
     base_env = {
@@ -7571,7 +7583,7 @@ def run_cpu_bisect_probe(
             use_torch = wt_dir / "tools" / "use_existing_torch.py"
             if use_torch.is_file():
                 torch_proc = subprocess.run(
-                    [python_exe, str(use_torch)],
+                    [py_exe, str(use_torch)],
                     cwd=str(wt_dir),
                     env=base_env,
                     capture_output=True,
@@ -7601,7 +7613,7 @@ def run_cpu_bisect_probe(
             for req_file in (cand_common_req, cand_cuda_req):
                 if not req_file.is_file():
                     continue
-                req_cmd = [python_exe, "-m", "pip", "install", "-q"]
+                req_cmd = [py_exe, "-m", "pip", "install", "-q"]
                 if eff_idx:
                     req_cmd.extend(["--index-url", eff_idx])
                 req_cmd.extend(["-r", str(req_file)])
@@ -7626,7 +7638,7 @@ def run_cpu_bisect_probe(
 
             install_proc = subprocess.run(
                 [
-                    python_exe,
+                    py_exe,
                     "-m",
                     "pip",
                     "install",
@@ -7658,6 +7670,48 @@ def run_cpu_bisect_probe(
                 )
                 return 2 if is_infra else 1
 
+            if sail_wheels_dir is not None:
+                sail_whls = (
+                    sorted(sail_wheels_dir.glob("*.whl"))
+                    if sail_wheels_dir.is_dir()
+                    else []
+                )
+                if not sail_whls:
+                    _write_probe_result(
+                        output_json,
+                        status="infra_error",
+                        stage="plugin_registration",
+                        target_signature="none",
+                        is_public_plugin_interface=False,
+                    )
+                    return 2
+                sail_install = subprocess.run(
+                    [
+                        py_exe,
+                        "-m",
+                        "pip",
+                        "install",
+                        "-q",
+                        "--no-deps",
+                        "--force-reinstall",
+                        *[str(w) for w in sail_whls],
+                    ],
+                    cwd=str(sail_root),
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                if sail_install.returncode != 0:
+                    _write_probe_result(
+                        output_json,
+                        status="infra_error",
+                        stage="plugin_registration",
+                        target_signature="none",
+                        is_public_plugin_interface=False,
+                    )
+                    return 2
+
             return run_sdk_cpu_fast_check(
                 vllm_src=wt_dir,
                 sail_root=sail_root,
@@ -7665,16 +7719,19 @@ def run_cpu_bisect_probe(
                 verified_pin=pin,
                 previous_baseline=previous_baseline,
                 output_json=output_json,
-                python_exe=python_exe,
+                python_exe=py_exe,
             )
-        except subprocess.TimeoutExpired:
-            _write_probe_result(
-                output_json,
-                status="infra_error",
-                stage="wheel_build",
-                target_signature="VLLM_TARGET_DEVICE=empty",
-                is_public_plugin_interface=True,
-            )
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                _write_probe_result(
+                    output_json,
+                    status="infra_error",
+                    stage="wheel_build",
+                    target_signature="VLLM_TARGET_DEVICE=empty",
+                    is_public_plugin_interface=True,
+                )
+            except OSError:
+                pass
             return 2
         finally:
             if wt_added:
@@ -8561,6 +8618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_cpu_probe = sub.add_parser("cpu-bisect-probe")
     p_cpu_probe.add_argument("--vllm-repo", type=Path, required=True)
     p_cpu_probe.add_argument("--sail-root", type=Path, default=REPO_ROOT)
+    p_cpu_probe.add_argument("--sail-wheels-dir", type=Path, default=None)
     p_cpu_probe.add_argument("--candidate-sha", required=True)
     p_cpu_probe.add_argument(
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
@@ -8605,11 +8663,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_cpu_bisect_probe(
             vllm_repo=args.vllm_repo,
             sail_root=args.sail_root,
+            sail_wheels_dir=args.sail_wheels_dir,
             candidate_sha=args.candidate_sha,
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
             pip_index_url=args.pip_index_url,
             output_json=args.output_json,
+            python_exe=sys.executable,
             timeout_sec=args.timeout_sec,
         )
 
