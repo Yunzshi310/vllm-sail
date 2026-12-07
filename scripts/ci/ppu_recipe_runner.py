@@ -18,7 +18,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPResponse, IncompleteRead
 from pathlib import Path
 from threading import Timer
@@ -36,6 +36,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
 from ppu_recipe import (  # noqa: E402
+    ValidationError,
+    _compute_parallel_and_dp_local,
+    _parse_flag_entries,
     _validate_resolved_topology_and_placeholders,
     infer_fast_sanity_layer_override,
     redact_and_verify_public_payload,
@@ -43,6 +46,11 @@ from ppu_recipe import (  # noqa: E402
     resolve_recipe,
     validate_paths,
 )
+
+SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
+    "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
+}
 
 STREAM_PROBE_TIMEOUT_S = 60.0
 STREAM_PROBE_MAX_BYTES = 64 * 1024
@@ -591,11 +599,256 @@ def _extract_per_question_evalscope(
     }
 
 
+_ARGV_PARALLEL_FLAG_MAP: dict[str, str] = {
+    "-tp": "tp",
+    "--tensor-parallel-size": "tp",
+    "-pp": "pp",
+    "--pipeline-parallel-size": "pp",
+    "-pcp": "pcp",
+    "--prefill-context-parallel-size": "pcp",
+    "-dp": "dp",
+    "--data-parallel-size": "dp",
+    "-dpl": "dpl",
+    "--data-parallel-size-local": "dpl",
+}
+
+
+def _parse_positive_int_value(name: str, raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{name} must be a positive integer, got {raw!r}"
+        ) from exc
+    if val <= 0:
+        raise ValidationError(f"{name} must be a positive integer, got {val}")
+    return val
+
+
+def _parse_cuda_visible_devices(raw: str) -> list[str]:
+    """Parse CUDA_VISIBLE_DEVICES and reject empty segments or duplicate device IDs."""
+    stripped = raw.strip()
+    if stripped in {"", "-1", "void", "none", "NoDevFiles"}:
+        return []
+    tokens = [tok.strip() for tok in stripped.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValidationError(
+            f"CUDA_VISIBLE_DEVICES contains empty device entry: {raw!r}"
+        )
+    if len(set(tokens)) != len(tokens):
+        raise ValidationError(
+            f"CUDA_VISIBLE_DEVICES contains duplicate device IDs: {raw!r}"
+        )
+    return tokens
+
+
+def _argv_parallel_demand(
+    argv: Any, env: Mapping[str, str] | None = None
+) -> tuple[int, int, int] | None:
+    """Parse actual launch parallel demand ``(ppu_count, dp_global, dp_local)`` from ``argv``."""
+    if not isinstance(argv, list | tuple) or not argv:
+        return None
+    vals: dict[str, int] = {}
+    idx = 0
+    tokens = [str(tok) for tok in argv]
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if "=" in tok:
+            flag, raw_val = tok.split("=", 1)
+            key = _ARGV_PARALLEL_FLAG_MAP.get(flag)
+            if key is not None:
+                vals[key] = _parse_positive_int_value(flag, raw_val.strip())
+            idx += 1
+            continue
+        key = _ARGV_PARALLEL_FLAG_MAP.get(tok)
+        if key is not None:
+            if idx + 1 >= len(tokens):
+                raise ValidationError(f"launch argv flag {tok!r} is missing a value")
+            vals[key] = _parse_positive_int_value(tok, tokens[idx + 1].strip())
+            idx += 2
+            continue
+        idx += 1
+    eff_env = os.environ if env is None else env
+    dp_global = vals.get("dp")
+    if dp_global is None:
+        env_dp_raw = eff_env.get("VLLM_DP_SIZE", "").strip()
+        dp_global = (
+            _parse_positive_int_value("VLLM_DP_SIZE", env_dp_raw) if env_dp_raw else 1
+        )
+    dp_local = vals.get("dpl", dp_global)
+    tp_val = vals.get("tp", 1)
+    pp_val = vals.get("pp", 1)
+    pcp_val = vals.get("pcp", 1)
+    return (tp_val * pp_val * pcp_val * dp_local, dp_global, dp_local)
+
+
+def _resolve_runner_device_budget(
+    resolved: Mapping[str, Any],
+    *,
+    max_devices: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    """Resolve single-node job device quota; explicit max_devices overrides hardware default, never narrower job/visible limits."""
+    limits: list[int] = []
+    if max_devices is not None:
+        if type(max_devices) is not int or max_devices <= 0:
+            raise ValidationError(
+                f"max_devices must be a positive integer, got {max_devices!r}"
+            )
+        limits.append(max_devices)
+    eff_env = os.environ if env is None else env
+    ci_count_raw = eff_env.get("PPU_CI_DEVICE_COUNT", "").strip()
+    if ci_count_raw:
+        limits.append(_parse_positive_int_value("PPU_CI_DEVICE_COUNT", ci_count_raw))
+    if "CUDA_VISIBLE_DEVICES" in eff_env:
+        limits.append(len(_parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])))
+    if limits:
+        return min(limits)
+    hw = resolved.get("hardware")
+    if isinstance(hw, str):
+        return SINGLE_NODE_MAX_DEVICES_BY_HARDWARE.get(hw)
+    return None
+
+
+def _check_runner_single_node_budget(
+    resolved: Mapping[str, Any],
+    *,
+    max_devices: int | None = None,
+    env: Mapping[str, str] | None = None,
+    host_env: Mapping[str, str] | None = None,
+) -> None:
+    topo = resolved.get("topology")
+    topo_nodes = 1
+    if isinstance(topo, Mapping):
+        nodes = topo.get("nodes", 1)
+        kind = topo.get("kind", "single_node")
+        if (isinstance(nodes, int) and not isinstance(nodes, bool) and nodes > 1) or (
+            isinstance(kind, str) and kind and kind != "single_node"
+        ):
+            raise ValidationError(
+                f"single-node runner cannot launch topology {kind!r} (nodes={nodes})"
+            )
+        if isinstance(nodes, int) and not isinstance(nodes, bool) and nodes >= 1:
+            topo_nodes = nodes
+    dp_local = resolved.get("dp_size_local")
+    dp_global = resolved.get("dp_size")
+    if (
+        isinstance(dp_local, int)
+        and not isinstance(dp_local, bool)
+        and isinstance(dp_global, int)
+        and not isinstance(dp_global, bool)
+        and dp_local != dp_global
+    ):
+        raise ValidationError(
+            f"single-node runner requires dp_size_local ({dp_local}) == dp_size ({dp_global})"
+        )
+
+    eff_env = os.environ if env is None else env
+    child_budget = _resolve_runner_device_budget(
+        resolved, max_devices=max_devices, env=eff_env
+    )
+    host_budget = (
+        _resolve_runner_device_budget(resolved, max_devices=max_devices, env=host_env)
+        if host_env is not None
+        else None
+    )
+
+    if host_env is not None:
+        if "CUDA_VISIBLE_DEVICES" in host_env:
+            host_devs = _parse_cuda_visible_devices(host_env["CUDA_VISIBLE_DEVICES"])
+            if "CUDA_VISIBLE_DEVICES" not in eff_env:
+                raise ValidationError(
+                    "launch env cannot drop host CUDA_VISIBLE_DEVICES allocation"
+                )
+            child_devs = _parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])
+            if not set(child_devs).issubset(set(host_devs)):
+                raise ValidationError(
+                    f"launch env CUDA_VISIBLE_DEVICES ({eff_env['CUDA_VISIBLE_DEVICES']!r}) "
+                    f"exceeds or diverges from host allocation ({host_env['CUDA_VISIBLE_DEVICES']!r})"
+                )
+        elif "CUDA_VISIBLE_DEVICES" in eff_env:
+            child_devs = _parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])
+            if host_budget is not None and len(child_devs) > host_budget:
+                raise ValidationError(
+                    f"launch env CUDA_VISIBLE_DEVICES ({eff_env['CUDA_VISIBLE_DEVICES']!r}) "
+                    f"exceeds available job device budget ({host_budget})"
+                )
+
+        host_ci_raw = host_env.get("PPU_CI_DEVICE_COUNT", "").strip()
+        child_ci_raw = eff_env.get("PPU_CI_DEVICE_COUNT", "").strip()
+        if host_ci_raw:
+            host_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", host_ci_raw
+            )
+            if not child_ci_raw:
+                raise ValidationError(
+                    "launch env cannot clear host PPU_CI_DEVICE_COUNT allocation"
+                )
+            child_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", child_ci_raw
+            )
+            if child_ci_count > host_ci_count:
+                raise ValidationError(
+                    f"launch env PPU_CI_DEVICE_COUNT ({child_ci_count}) "
+                    f"exceeds host allocation ({host_ci_count})"
+                )
+        elif child_ci_raw:
+            child_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", child_ci_raw
+            )
+            if host_budget is not None and child_ci_count > host_budget:
+                raise ValidationError(
+                    f"launch env PPU_CI_DEVICE_COUNT ({child_ci_count}) "
+                    f"exceeds available job device budget ({host_budget})"
+                )
+
+    budgets = [b for b in (child_budget, host_budget) if b is not None]
+    eff_max_devices = min(budgets) if budgets else None
+
+    demand_candidates: list[int] = []
+    ppu_count = resolved.get("ppu_count")
+    if isinstance(ppu_count, int) and not isinstance(ppu_count, bool):
+        demand_candidates.append(ppu_count)
+    if "flags" in resolved:
+        entries = _parse_flag_entries(list(resolved["flags"]))
+        calc_ppu, calc_dp, calc_dp_local, _, _, _ = _compute_parallel_and_dp_local(
+            entries,
+            resolved.get("server_env", {}),
+            topo_nodes=topo_nodes,
+            context="runner_device_budget",
+            base_env=eff_env,
+        )
+        if calc_dp_local != calc_dp:
+            raise ValidationError(
+                f"single-node runner requires dp_size_local ({calc_dp_local}) == dp_size ({calc_dp})"
+            )
+        demand_candidates.append(calc_ppu)
+    argv_demand = _argv_parallel_demand(resolved.get("argv"), env=eff_env)
+    if argv_demand is not None:
+        argv_ppu, argv_dp, argv_dp_local = argv_demand
+        if argv_dp_local != argv_dp:
+            raise ValidationError(
+                f"single-node runner requires argv dp_size_local ({argv_dp_local}) == dp_size ({argv_dp})"
+            )
+        demand_candidates.append(argv_ppu)
+
+    eff_ppu_count = max(demand_candidates) if demand_candidates else None
+    if (
+        eff_max_devices is not None
+        and eff_ppu_count is not None
+        and eff_ppu_count > eff_max_devices
+    ):
+        raise ValidationError(
+            f"recipe requires {eff_ppu_count} devices, exceeding available job device budget ({eff_max_devices})"
+        )
+
+
 def _launch_resolved_server(
     resolved: dict[str, Any],
     *,
     log_path: Path,
     model_dir: Path | None = None,
+    max_devices: int | None = None,
 ) -> subprocess.Popen[bytes]:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in resolved.get("server_env", {}).items()})
@@ -604,6 +857,9 @@ def _launch_resolved_server(
         _validate_resolved_topology_and_placeholders(
             resolved, context="launch_resolved_server", base_env=env
         )
+    _check_runner_single_node_budget(
+        resolved, max_devices=max_devices, env=env, host_env=os.environ
+    )
     if (
         model_dir is not None
         and model_dir.parent.name == "snapshots"
@@ -640,6 +896,7 @@ def _attempt_fast_sanity_once(
     probe: dict[str, Any],
     results_dir: Path,
     label: str,
+    max_devices: int | None = None,
 ) -> dict[str, Any]:
     base_name = f"recipe-{label}-{secrets.token_hex(4)}"
     resolved = resolve_recipe(
@@ -659,7 +916,12 @@ def _attempt_fast_sanity_once(
     t_start = time.monotonic()
     try:
         _record_phase("server_startup")
-        proc = _launch_resolved_server(resolved, log_path=log_path, model_dir=model_dir)
+        proc = _launch_resolved_server(
+            resolved,
+            log_path=log_path,
+            model_dir=model_dir,
+            max_devices=max_devices,
+        )
         cold_start_s = _wait_server_ready(
             proc,
             log_path,
@@ -726,6 +988,7 @@ def run_fast_sanity(
     layer_mode: str = "auto",
     parser_mode: str = "required",
     queue_s: float = 0.0,
+    max_devices: int | None = None,
 ) -> dict[str, Any]:
     """Run ``fast_sanity`` (2-layer dummy first, optional fallback to full-layer dummy)."""
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -751,7 +1014,14 @@ def run_fast_sanity(
     effective_env = {
         **os.environ,
         **{k: str(v) for k, v in base_resolved.get("server_env", {}).items()},
+        **{k: str(v) for k, v in base_resolved.get("runtime_env", {}).items()},
     }
+    _check_runner_single_node_budget(
+        base_resolved,
+        max_devices=max_devices,
+        env=effective_env,
+        host_env=os.environ,
+    )
     model_dir = resolve_local_checkpoint_dir(
         base_resolved["resolved_model"], env=effective_env
     )
@@ -788,6 +1058,7 @@ def run_fast_sanity(
             probe=probe,
             results_dir=results_dir,
             label="fast_2l",
+            max_devices=max_devices,
         )
         attempts.append(res_2l)
     did_fallback = False
@@ -823,6 +1094,7 @@ def run_fast_sanity(
             probe=probe,
             results_dir=results_dir,
             label="fast_full",
+            max_devices=max_devices,
         )
         attempts.append(res_full)
 
@@ -954,6 +1226,7 @@ def run_model_sanity(
     queue_s: float = 0.0,
     limit: int | None = None,
     post_ready_sleep: int = 30,
+    max_devices: int | None = None,
 ) -> dict[str, Any]:
     """Run ``model_sanity``: 1 server -> probe -> GSM8K 1319 -> drain/reset -> bench [1,16]."""
     results_dir.mkdir(parents=True, exist_ok=True)
@@ -996,6 +1269,17 @@ def run_model_sanity(
         served_model_name=f"recipe-ms-{secrets.token_hex(4)}",
     )
     unique_served = resolved["served_name"]
+    ms_effective_env = {
+        **os.environ,
+        **{k: str(v) for k, v in resolved.get("server_env", {}).items()},
+        **{k: str(v) for k, v in resolved.get("runtime_env", {}).items()},
+    }
+    _check_runner_single_node_budget(
+        resolved,
+        max_devices=max_devices,
+        env=ms_effective_env,
+        host_env=os.environ,
+    )
     gsm8k_path = os.environ.get("GSM8K_DATASET_PATH", "")
     if not gsm8k_path:
         raise OSError("GSM8K_DATASET_PATH must be set for model_sanity")
@@ -1007,7 +1291,9 @@ def run_model_sanity(
     proc: subprocess.Popen[bytes] | None = None
     try:
         _record_phase("server_startup")
-        proc = _launch_resolved_server(resolved, log_path=log_path)
+        proc = _launch_resolved_server(
+            resolved, log_path=log_path, max_devices=max_devices
+        )
         ready_budget = max(
             ready_timeout,
             int(
@@ -1287,6 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--queue-s", type=float, default=0.0)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--post-ready-sleep", type=int, default=30)
+    parser.add_argument("--max-devices", type=int, default=None)
     args = parser.parse_args(argv)
 
     if args.tier == "fast_sanity":
@@ -1302,6 +1589,7 @@ def main(argv: list[str] | None = None) -> int:
             layer_mode=args.layer_mode,
             parser_mode=args.vllm_parser,
             queue_s=args.queue_s,
+            max_devices=args.max_devices,
         )
     else:
         res = run_model_sanity(
@@ -1317,6 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
             queue_s=args.queue_s,
             limit=args.limit,
             post_ready_sleep=args.post_ready_sleep,
+            max_devices=args.max_devices,
         )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res["status"] == "pass" else 1

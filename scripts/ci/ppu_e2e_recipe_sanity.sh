@@ -330,5 +330,8 @@ runner_args=(
 if [[ -n "${PRESET}" ]]; then
     runner_args+=(--preset "${PRESET}")
 fi
+if [[ -n "${PPU_CI_DEVICE_COUNT:-}" ]]; then
+    runner_args+=(--max-devices "${PPU_CI_DEVICE_COUNT}")
+fi
 
 python "${ROOT_DIR}/scripts/ci/ppu_recipe_runner.py" "${runner_args[@]}"

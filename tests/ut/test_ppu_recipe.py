@@ -5356,3 +5356,147 @@ def test_diff_reports_historical_base_noop_long_context_deletions(
     assert "Kimi-K2.6.yaml (default, zhenwu_m890, eval_longctx)" in diff_md
     assert "`catalog` -> `—`" in diff_md
     assert "Kimi-K2.6.yaml (default, zhenwu_m890, baseline)" not in diff_md
+
+
+def test_runner_rejects_serve_launch_exceeding_job_device_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
+        policy_path=POLICY_DIR / "models" / "glm-5.3.yaml",
+        tier="model_sanity",
+    )
+    assert resolved["ppu_count"] == 4
+    launched: list[tuple[list[str], dict[str, str]]] = []
+
+    class _FakeProc:
+        pass
+
+    def _fake_popen(argv, **kwargs):
+        launched.append((list(argv), dict(kwargs.get("env") or {})))
+        return _FakeProc()
+
+    monkeypatch.setattr(ppu_recipe_runner.subprocess, "Popen", _fake_popen)
+    monkeypatch.delenv("PPU_CI_DEVICE_COUNT", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+    # Counterexamples: 3-card budget via --max-devices, PPU_CI_DEVICE_COUNT, or CUDA_VISIBLE_DEVICES
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner._launch_resolved_server(
+            resolved, log_path=tmp_path / "fail-arg.log", max_devices=3
+        )
+    assert launched == []
+
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", "3")
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner._launch_resolved_server(
+            resolved, log_path=tmp_path / "fail-env.log", max_devices=4
+        )
+    assert launched == []
+
+    monkeypatch.delenv("PPU_CI_DEVICE_COUNT", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner._launch_resolved_server(
+            resolved, log_path=tmp_path / "fail-cvd.log"
+        )
+    assert launched == []
+
+    # Duplicate CUDA_VISIBLE_DEVICES IDs (only 3 unique devices) rejected on both fast & model CLIs
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", "4")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,2")
+    for tier in ("fast_sanity", "model_sanity"):
+        with pytest.raises(ppu_recipe.ValidationError, match="duplicate device IDs"):
+            ppu_recipe_runner.main(
+                [
+                    "--tier",
+                    tier,
+                    "--recipe",
+                    str(RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"),
+                    "--policy",
+                    str(POLICY_DIR / "models" / "glm-5.3.yaml"),
+                    "--results-dir",
+                    str(tmp_path / f"cli-dup-{tier}"),
+                    "--vllm-parser",
+                    "skip",
+                    "--max-devices",
+                    "4",
+                ]
+            )
+    assert launched == []
+
+    # On a 4-card host (4,5,6,7), neither server_env nor runtime_env may pass disjoint/widened
+    # CUDA_VISIBLE_DEVICES or widened PPU_CI_DEVICE_COUNT into Popen.
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", "4")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    for env_field in ("server_env", "runtime_env"):
+        for override, pattern in (
+            ({"CUDA_VISIBLE_DEVICES": "0,1,2,3"}, "exceeds or diverges"),
+            ({"CUDA_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"}, "exceeds or diverges"),
+            ({"PPU_CI_DEVICE_COUNT": "8"}, "exceeds host allocation"),
+        ):
+            tampered = {
+                **resolved,
+                env_field: {**resolved.get(env_field, {}), **override},
+            }
+            with pytest.raises(ppu_recipe.ValidationError, match=pattern):
+                ppu_recipe_runner._launch_resolved_server(
+                    tampered, log_path=tmp_path / f"fail-{env_field}.log", max_devices=4
+                )
+    assert launched == []
+
+    # Tampered ppu_count=3 summary cannot bypass real TP4 flags/argv demand under 3-card budget
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", "3")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2")
+    tampered_count = {**resolved, "ppu_count": 3}
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner._launch_resolved_server(
+            tampered_count, log_path=tmp_path / "fail-tampered-count.log", max_devices=3
+        )
+    tampered_argv_only = {k: v for k, v in tampered_count.items() if k != "flags"}
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner._launch_resolved_server(
+            tampered_argv_only,
+            log_path=tmp_path / "fail-tampered-argv.log",
+            max_devices=3,
+        )
+    assert launched == []
+
+    # CLI --max-devices fails closed inside run_model_sanity before launching server
+    monkeypatch.delenv("PPU_CI_DEVICE_COUNT", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    with pytest.raises(ppu_recipe.ValidationError, match="device budget"):
+        ppu_recipe_runner.main(
+            [
+                "--tier",
+                "model_sanity",
+                "--recipe",
+                str(RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"),
+                "--policy",
+                str(POLICY_DIR / "models" / "glm-5.3.yaml"),
+                "--results-dir",
+                str(tmp_path / "cli-fail"),
+                "--vllm-parser",
+                "skip",
+                "--max-devices",
+                "3",
+            ]
+        )
+    assert launched == []
+
+    # Normal control: 4-card budget launches cleanly and forwards exact host allocation to Popen
+    monkeypatch.setenv("PPU_CI_DEVICE_COUNT", "4")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    ppu_recipe_runner._launch_resolved_server(
+        resolved, log_path=tmp_path / "ok.log", max_devices=4
+    )
+    assert len(launched) == 1
+    launched_argv, launched_env = launched[0]
+    tp_idx = launched_argv.index("--tensor-parallel-size")
+    assert launched_argv[tp_idx + 1] == "4"
+    assert launched_env["PPU_CI_DEVICE_COUNT"] == "4"
+    assert launched_env["CUDA_VISIBLE_DEVICES"] == "4,5,6,7"
+
+    # Also verify ppu_e2e_recipe_sanity.sh forwards --max-devices when PPU_CI_DEVICE_COUNT is set
+    sanity_sh = (CI_DIR / "ppu_e2e_recipe_sanity.sh").read_text(encoding="utf-8")
+    assert '--max-devices "${PPU_CI_DEVICE_COUNT}"' in sanity_sh
