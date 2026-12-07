@@ -27,6 +27,7 @@ keeping both runs.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -36,6 +37,7 @@ REPO_ROOT = CI_DIR.parents[1]
 CATALOG = CI_DIR / "ppu_e2e_models.json"
 SINGLE_NODE_MAX_DEVICES_BY_HARDWARE: dict[str, int] = {
     "zhenwu_m890": 8,
+    "zhenwu_810e": 16,
 }
 
 
@@ -116,20 +118,55 @@ def build_accuracy_matrix(catalog: list[dict], models: str) -> dict:
     return {"include": include}
 
 
+def _resolve_repo_file(
+    repo_root: Path, rel_path: Path, *, allow_missing: bool = False
+) -> Path:
+    if repo_root.is_symlink():
+        raise ValueError(f"repo_root must not be a symlink: {repo_root}")
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"repository path must be relative without '..': {rel_path}")
+    root_res = repo_root.resolve()
+    cur = repo_root
+    for part in rel_path.parts:
+        if not part or part == ".":
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink not allowed in repository path: {cur}")
+    if not allow_missing and not cur.is_file():
+        raise ValueError(f"repository file not found: {rel_path}")
+    resolved = cur.resolve() if cur.exists() else (cur.parent.resolve() / cur.name)
+    try:
+        common = os.path.commonpath([str(root_res), str(resolved)])
+    except ValueError as exc:
+        raise ValueError(f"repository path escapes repo_root: {rel_path}") from exc
+    if common != str(root_res) or resolved == root_res:
+        raise ValueError(f"repository path escapes repo_root: {rel_path}")
+    return cur
+
+
 def _recipe_entries(
     models: str,
     tier: str,
     *,
     hardware: str | None = "zhenwu_m890",
     max_devices: int | None = None,
+    repo_root: Path | None = None,
 ) -> Iterator[tuple[dict, list[str], dict]]:
     if str(CI_DIR) not in sys.path:
         sys.path.insert(0, str(CI_DIR))
     import ppu_recipe
 
+    active_root = repo_root if repo_root is not None else REPO_ROOT
+    if active_root.is_symlink() or not active_root.is_dir():
+        raise ValueError(f"invalid repository root: {active_root}")
+
     if tier not in ppu_recipe.POLICY_TIERS:
         raise ValueError(f"unknown recipe tier {tier!r}")
-    policy_dir = REPO_ROOT / "tests" / "ppu" / "policy" / "models"
+    policy_rel_dir = Path("tests") / "ppu" / "policy" / "models"
+    policy_dir = active_root / policy_rel_dir
+    if policy_dir.is_symlink():
+        raise ValueError(f"symlink not allowed in repository path: {policy_dir}")
     policy_files = sorted(policy_dir.glob("*.yaml"))
     by_slug = {path.stem: path for path in policy_files}
     requested = [item.strip() for item in models.split(",") if item.strip()]
@@ -150,18 +187,21 @@ def _recipe_entries(
     )
     selected_keys = requested if requested else list(by_slug)
     for slug in selected_keys:
-        pol_path = by_slug[slug]
+        pol_path = _resolve_repo_file(active_root, policy_rel_dir / by_slug[slug].name)
         pol_doc = ppu_recipe._load_yaml(pol_path)
+        if isinstance(pol_doc, dict) and isinstance(pol_doc.get("recipe"), str):
+            _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
         ppu_recipe.validate_policy_structure(
-            pol_doc, context=str(pol_path), base_dir=REPO_ROOT
+            pol_doc, context=str(pol_path), base_dir=active_root
         )
         if tier not in pol_doc.get("tiers", {}):
             if requested:
                 raise ValueError(f"recipe policy {slug!r} has no tier {tier!r}")
             continue
-        rec_rel = Path(pol_doc["recipe"])
-        rec_path = rec_rel if rec_rel.is_absolute() else (REPO_ROOT / rec_rel)
-        resolved = ppu_recipe.resolve_recipe(rec_path, policy_path=pol_path, tier=tier)
+        rec_path = _resolve_repo_file(active_root, Path(pol_doc["recipe"]))
+        resolved = ppu_recipe.resolve_recipe(
+            rec_path, policy_path=pol_path, base_dir=active_root, tier=tier
+        )
         topo = resolved["topology"]
         if topo["nodes"] > 1 or topo["kind"] == "pd_disagg":
             if requested:
@@ -195,9 +235,10 @@ def _recipe_entries(
         yield (
             {
                 "key": slug,
-                "policy_path": pol_path.relative_to(REPO_ROOT).as_posix(),
-                "recipe_path": rec_path.relative_to(REPO_ROOT).as_posix(),
+                "policy_path": pol_path.relative_to(active_root).as_posix(),
+                "recipe_path": rec_path.relative_to(active_root).as_posix(),
                 "variant": resolved["variant"],
+                "hardware": resolved["hardware"],
                 "model_id": resolved["hf_model_id"],
                 "golden_model_key": resolved["golden_model_key"],
                 "ppu_count": int(resolved["ppu_count"]),
@@ -219,13 +260,18 @@ def build_recipe_matrix(
     *,
     hardware: str | None = "zhenwu_m890",
     max_devices: int | None = None,
+    repo_root: Path | None = None,
 ) -> dict:
     """Select all policies defining the tier, or require it for each explicit key."""
     return {
         "include": [
             entry
             for entry, _, _ in _recipe_entries(
-                models, tier, hardware=hardware, max_devices=max_devices
+                models,
+                tier,
+                hardware=hardware,
+                max_devices=max_devices,
+                repo_root=repo_root,
             )
         ]
     }
@@ -286,9 +332,40 @@ def scheduled_legacy_accuracy_cases(selected: list[dict]) -> list[str]:
 
 def main(argv: list[str]) -> int:
     if argv and argv[0] == "--recipes":
-        models = argv[1] if len(argv) > 1 else ""
-        tier = argv[2] if len(argv) > 2 else "fast_sanity"
-        recipe_matrix = build_recipe_matrix(models, tier=tier)
+        hardware: str | None = "zhenwu_m890"
+        repo_root: Path | None = None
+        positionals: list[str] = []
+        idx = 1
+        while idx < len(argv):
+            token = argv[idx]
+            if token == "--hardware":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--hardware requires a hardware target or 'all'")
+                target = argv[idx + 1]
+                if (
+                    target != "all"
+                    and target not in SINGLE_NODE_MAX_DEVICES_BY_HARDWARE
+                ):
+                    raise ValueError(f"unknown hardware target: {target!r}")
+                hardware = None if target == "all" else target
+                idx += 2
+            elif token == "--repo-root":
+                if idx + 1 >= len(argv):
+                    raise ValueError("--repo-root requires a path")
+                repo_root = Path(argv[idx + 1])
+                idx += 2
+            elif token.startswith("--"):
+                raise ValueError(f"unknown option: {token!r}")
+            else:
+                positionals.append(token)
+                idx += 1
+        if len(positionals) > 2:
+            raise ValueError("too many positional arguments for --recipes")
+        models = positionals[0] if len(positionals) > 0 else ""
+        tier = positionals[1] if len(positionals) > 1 else "fast_sanity"
+        recipe_matrix = build_recipe_matrix(
+            models, tier=tier, hardware=hardware, repo_root=repo_root
+        )
         print(f"recipe_matrix={json.dumps(recipe_matrix, separators=(',', ':'))}")
         return 0
     models = argv[0] if argv else ""

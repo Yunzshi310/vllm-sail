@@ -36,7 +36,6 @@ PPU_CI_QUEUE_S="${PPU_CI_QUEUE_S:-0}"
 mkdir -p "${RESULTS_DIR}"
 RESULTS_DIR="$(cd -- "${RESULTS_DIR}" && pwd)"
 rm -f -- "${RESULTS_DIR}/provenance.json" "${RESULTS_DIR}/runtime-fingerprint.json"
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY || true
 
 export PPU_RECIPE_PHASE_FILE="${RESULTS_DIR}/recipe-phase.txt"
 record_phase() {
@@ -203,25 +202,33 @@ if [[ "${TIER}" == "model_sanity" ]]; then
 fi
 
 if [[ "${SKIP_WHEEL_INSTALL}" == "false" ]]; then
+    # shellcheck source=scripts/ci/ppu_ci_deps.sh
+    source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
     python -m pip install --no-deps --force-reinstall "${vllm_wheel}"
     python -m pip install --no-deps --force-reinstall "${sail_wheel}"
     PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-        python -m pip install -r "${ROOT_DIR}/requirements/ci-runtime.txt"
+        ppu_ci_pip_install_online -r "${ROOT_DIR}/requirements/ci-runtime.txt"
     if [[ "${TIER}" == "model_sanity" ]]; then
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 elif [[ "${TIER}" == "model_sanity" ]]; then
     if ! python -c 'from evalscope import TaskConfig, run_task' >/dev/null 2>&1; then
+        # shellcheck source=scripts/ci/ppu_ci_deps.sh
+        source "${CI_SCRIPT_DIR}/ppu_ci_deps.sh"
         PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/ \
-            python -m pip install "evalscope==1.14.1"
+            ppu_ci_pip_install_online "evalscope==1.14.1"
         python -c 'from evalscope import TaskConfig, run_task'
     fi
 fi
 
 python "${CI_SCRIPT_DIR}/ppu_image_stack.py" verify \
     --sdk /usr/local/PPU_SDK --output "/tmp/ppu-recipe-image-stack.json"
+
+# Clear cluster/runner HTTP(S) proxies after online dependency installation so
+# local vLLM serve probes and EvalScope loopback traffic never traverse a proxy.
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY || true
 
 cd /tmp
 unset PYTHONPATH

@@ -481,27 +481,72 @@ def test_ci_uses_workflow_configured_build_and_runtime_image():
             "ci_registry_username": "${{ secrets.RELEASE_USERNAME }}",
             "ci_registry_token": "${{ secrets.RELEASE_TOKEN }}",
         }
-    for name in (
-        "_ppu-accuracy-tests.yaml",
-        "_ppu-kernel-perf.yaml",
+    from scripts.ci import ppu_ci_images
+
+    runtime_image = str(ppu_ci_images.load_ci_images()["runtime_image"])
+    trusted_checkout_workflows = {
+        "_ppu-recipe-model-sanity.yaml",
+        "ppu-accuracy-nightly.yaml",
+        "ppu-build-and-test.yaml",
+    }
+    k8s_pr_leaf_workflows = {
         "_ppu-model-tests.yaml",
         "_ppu-pin-ut.yaml",
         "_ppu-recipe-fast-sanity.yaml",
-        "_ppu-recipe-model-sanity.yaml",
         "_ppu-upstream-reuse.yaml",
-        "ppu-accuracy-nightly.yaml",
-        "ppu-build-and-test.yaml",
+    }
+    bare_metal_leaf_workflows = {
+        "_ppu-accuracy-tests.yaml",
+        "_ppu-kernel-perf.yaml",
+    }
+    for name in sorted(
+        trusted_checkout_workflows | k8s_pr_leaf_workflows | bare_metal_leaf_workflows
     ):
+        assert runtime_image not in (WORKFLOW.parent / name).read_text(), (
+            f"{name} must read runtime_image from scripts/ci/ppu_ci_images.json"
+        )
         runtime_workflow = yaml.safe_load((WORKFLOW.parent / name).read_text())
-        set_image = next(
-            step
+        job_with_image, set_image = next(
+            (job, step)
             for job in runtime_workflow["jobs"].values()
             for step in job.get("steps", [])
             if step.get("name") == "Set the CI runtime image"
         )
-        assert set_image["if"] == "github.event_name != 'pull_request'"
-        assert set_image["env"] == {"CI_RUNTIME_IMAGE": image}
-        assert "PPU_CI_RUNTIME_IMAGE=%s" in set_image["run"]
+        if name in trusted_checkout_workflows:
+            if name == "_ppu-recipe-model-sanity.yaml":
+                assert set_image["id"] == "runtime-image"
+                assert (
+                    'python3 -I "$TRUSTED_DIR/scripts/ci/ppu_ci_images.py" --recipe-image'
+                    in set_image["run"]
+                )
+                assert (
+                    set_image["env"]["TRUSTED_DIR"]
+                    == "${{ steps.runtime.outputs.trusted }}"
+                )
+                assert any(
+                    s.get("with", {}).get("ref") == "${{ github.sha }}"
+                    and s["with"].get("path")
+                    == "${{ steps.runtime.outputs.trusted_rel }}"
+                    and s["with"].get("persist-credentials") is False
+                    for s in job_with_image["steps"]
+                )
+                continue
+            assert set_image["if"] == "github.event_name != 'pull_request'"
+            assert "ppu_ci_images.py" in set_image["run"]
+        elif name in k8s_pr_leaf_workflows:
+            assert "if" not in set_image
+            assert set_image["id"] == "runtime-image"
+            assert set_image["uses"] == "actions/github-script@v7"
+            script = set_image["with"]["script"]
+            assert "scripts/ci/ppu_ci_images.json" in script
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image)" in script
+        else:
+            assert set_image["if"] == "github.event_name != 'pull_request'"
+            assert set_image["uses"] == "actions/github-script@v7"
+            script = set_image["with"]["script"]
+            assert "scripts/ci/ppu_ci_images.json" in script
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE', image)" in script
+            assert "core.exportVariable('PPU_CI_RUNTIME_IMAGE_V034', image)" in script
     pipeline = yaml.safe_load((WORKFLOW.parent / "ppu-build-and-test.yaml").read_text())
     assert "runtime_image" not in pipeline[True]["workflow_call"]["inputs"]
     assert pipeline["jobs"]["build"]["secrets"] == {
