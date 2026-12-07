@@ -37,6 +37,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from ppu_recipe import (  # noqa: E402
     ValidationError,
+    _compute_parallel_and_dp_local,
+    _parse_flag_entries,
     _validate_resolved_topology_and_placeholders,
     infer_fast_sanity_layer_override,
     redact_and_verify_public_payload,
@@ -597,6 +599,89 @@ def _extract_per_question_evalscope(
     }
 
 
+_ARGV_PARALLEL_FLAG_MAP: dict[str, str] = {
+    "-tp": "tp",
+    "--tensor-parallel-size": "tp",
+    "-pp": "pp",
+    "--pipeline-parallel-size": "pp",
+    "-pcp": "pcp",
+    "--prefill-context-parallel-size": "pcp",
+    "-dp": "dp",
+    "--data-parallel-size": "dp",
+    "-dpl": "dpl",
+    "--data-parallel-size-local": "dpl",
+}
+
+
+def _parse_positive_int_value(name: str, raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            f"{name} must be a positive integer, got {raw!r}"
+        ) from exc
+    if val <= 0:
+        raise ValidationError(f"{name} must be a positive integer, got {val}")
+    return val
+
+
+def _parse_cuda_visible_devices(raw: str) -> list[str]:
+    """Parse CUDA_VISIBLE_DEVICES and reject empty segments or duplicate device IDs."""
+    stripped = raw.strip()
+    if stripped in {"", "-1", "void", "none", "NoDevFiles"}:
+        return []
+    tokens = [tok.strip() for tok in stripped.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValidationError(
+            f"CUDA_VISIBLE_DEVICES contains empty device entry: {raw!r}"
+        )
+    if len(set(tokens)) != len(tokens):
+        raise ValidationError(
+            f"CUDA_VISIBLE_DEVICES contains duplicate device IDs: {raw!r}"
+        )
+    return tokens
+
+
+def _argv_parallel_demand(
+    argv: Any, env: Mapping[str, str] | None = None
+) -> tuple[int, int, int] | None:
+    """Parse actual launch parallel demand ``(ppu_count, dp_global, dp_local)`` from ``argv``."""
+    if not isinstance(argv, list | tuple) or not argv:
+        return None
+    vals: dict[str, int] = {}
+    idx = 0
+    tokens = [str(tok) for tok in argv]
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if "=" in tok:
+            flag, raw_val = tok.split("=", 1)
+            key = _ARGV_PARALLEL_FLAG_MAP.get(flag)
+            if key is not None:
+                vals[key] = _parse_positive_int_value(flag, raw_val.strip())
+            idx += 1
+            continue
+        key = _ARGV_PARALLEL_FLAG_MAP.get(tok)
+        if key is not None:
+            if idx + 1 >= len(tokens):
+                raise ValidationError(f"launch argv flag {tok!r} is missing a value")
+            vals[key] = _parse_positive_int_value(tok, tokens[idx + 1].strip())
+            idx += 2
+            continue
+        idx += 1
+    eff_env = os.environ if env is None else env
+    dp_global = vals.get("dp")
+    if dp_global is None:
+        env_dp_raw = eff_env.get("VLLM_DP_SIZE", "").strip()
+        dp_global = (
+            _parse_positive_int_value("VLLM_DP_SIZE", env_dp_raw) if env_dp_raw else 1
+        )
+    dp_local = vals.get("dpl", dp_global)
+    tp_val = vals.get("tp", 1)
+    pp_val = vals.get("pp", 1)
+    pcp_val = vals.get("pcp", 1)
+    return (tp_val * pp_val * pcp_val * dp_local, dp_global, dp_local)
+
+
 def _resolve_runner_device_budget(
     resolved: Mapping[str, Any],
     *,
@@ -614,25 +699,9 @@ def _resolve_runner_device_budget(
     eff_env = os.environ if env is None else env
     ci_count_raw = eff_env.get("PPU_CI_DEVICE_COUNT", "").strip()
     if ci_count_raw:
-        try:
-            ci_count = int(ci_count_raw)
-        except ValueError as exc:
-            raise ValidationError(
-                f"PPU_CI_DEVICE_COUNT must be a positive integer, got {ci_count_raw!r}"
-            ) from exc
-        if ci_count <= 0:
-            raise ValidationError(
-                f"PPU_CI_DEVICE_COUNT must be a positive integer, got {ci_count}"
-            )
-        limits.append(ci_count)
+        limits.append(_parse_positive_int_value("PPU_CI_DEVICE_COUNT", ci_count_raw))
     if "CUDA_VISIBLE_DEVICES" in eff_env:
-        cvd_raw = eff_env["CUDA_VISIBLE_DEVICES"].strip()
-        if cvd_raw in {"", "-1", "void", "none", "NoDevFiles"}:
-            limits.append(0)
-        else:
-            limits.append(
-                len([tok.strip() for tok in cvd_raw.split(",") if tok.strip()])
-            )
+        limits.append(len(_parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])))
     if limits:
         return min(limits)
     hw = resolved.get("hardware")
@@ -649,6 +718,7 @@ def _check_runner_single_node_budget(
     host_env: Mapping[str, str] | None = None,
 ) -> None:
     topo = resolved.get("topology")
+    topo_nodes = 1
     if isinstance(topo, Mapping):
         nodes = topo.get("nodes", 1)
         kind = topo.get("kind", "single_node")
@@ -658,6 +728,8 @@ def _check_runner_single_node_budget(
             raise ValidationError(
                 f"single-node runner cannot launch topology {kind!r} (nodes={nodes})"
             )
+        if isinstance(nodes, int) and not isinstance(nodes, bool) and nodes >= 1:
+            topo_nodes = nodes
     dp_local = resolved.get("dp_size_local")
     dp_global = resolved.get("dp_size")
     if (
@@ -670,30 +742,104 @@ def _check_runner_single_node_budget(
         raise ValidationError(
             f"single-node runner requires dp_size_local ({dp_local}) == dp_size ({dp_global})"
         )
-    budgets = [
-        b
-        for b in (
-            _resolve_runner_device_budget(resolved, max_devices=max_devices, env=env),
-            (
-                _resolve_runner_device_budget(
-                    resolved, max_devices=max_devices, env=host_env
+
+    eff_env = os.environ if env is None else env
+    child_budget = _resolve_runner_device_budget(
+        resolved, max_devices=max_devices, env=eff_env
+    )
+    host_budget = (
+        _resolve_runner_device_budget(resolved, max_devices=max_devices, env=host_env)
+        if host_env is not None
+        else None
+    )
+
+    if host_env is not None:
+        if "CUDA_VISIBLE_DEVICES" in host_env:
+            host_devs = _parse_cuda_visible_devices(host_env["CUDA_VISIBLE_DEVICES"])
+            if "CUDA_VISIBLE_DEVICES" not in eff_env:
+                raise ValidationError(
+                    "launch env cannot drop host CUDA_VISIBLE_DEVICES allocation"
                 )
-                if host_env is not None
-                else None
-            ),
-        )
-        if b is not None
-    ]
+            child_devs = _parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])
+            if not set(child_devs).issubset(set(host_devs)):
+                raise ValidationError(
+                    f"launch env CUDA_VISIBLE_DEVICES ({eff_env['CUDA_VISIBLE_DEVICES']!r}) "
+                    f"exceeds or diverges from host allocation ({host_env['CUDA_VISIBLE_DEVICES']!r})"
+                )
+        elif "CUDA_VISIBLE_DEVICES" in eff_env:
+            child_devs = _parse_cuda_visible_devices(eff_env["CUDA_VISIBLE_DEVICES"])
+            if host_budget is not None and len(child_devs) > host_budget:
+                raise ValidationError(
+                    f"launch env CUDA_VISIBLE_DEVICES ({eff_env['CUDA_VISIBLE_DEVICES']!r}) "
+                    f"exceeds available job device budget ({host_budget})"
+                )
+
+        host_ci_raw = host_env.get("PPU_CI_DEVICE_COUNT", "").strip()
+        child_ci_raw = eff_env.get("PPU_CI_DEVICE_COUNT", "").strip()
+        if host_ci_raw:
+            host_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", host_ci_raw
+            )
+            if not child_ci_raw:
+                raise ValidationError(
+                    "launch env cannot clear host PPU_CI_DEVICE_COUNT allocation"
+                )
+            child_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", child_ci_raw
+            )
+            if child_ci_count > host_ci_count:
+                raise ValidationError(
+                    f"launch env PPU_CI_DEVICE_COUNT ({child_ci_count}) "
+                    f"exceeds host allocation ({host_ci_count})"
+                )
+        elif child_ci_raw:
+            child_ci_count = _parse_positive_int_value(
+                "PPU_CI_DEVICE_COUNT", child_ci_raw
+            )
+            if host_budget is not None and child_ci_count > host_budget:
+                raise ValidationError(
+                    f"launch env PPU_CI_DEVICE_COUNT ({child_ci_count}) "
+                    f"exceeds available job device budget ({host_budget})"
+                )
+
+    budgets = [b for b in (child_budget, host_budget) if b is not None]
     eff_max_devices = min(budgets) if budgets else None
+
+    demand_candidates: list[int] = []
     ppu_count = resolved.get("ppu_count")
+    if isinstance(ppu_count, int) and not isinstance(ppu_count, bool):
+        demand_candidates.append(ppu_count)
+    if "flags" in resolved:
+        entries = _parse_flag_entries(list(resolved["flags"]))
+        calc_ppu, calc_dp, calc_dp_local, _, _, _ = _compute_parallel_and_dp_local(
+            entries,
+            resolved.get("server_env", {}),
+            topo_nodes=topo_nodes,
+            context="runner_device_budget",
+            base_env=eff_env,
+        )
+        if calc_dp_local != calc_dp:
+            raise ValidationError(
+                f"single-node runner requires dp_size_local ({calc_dp_local}) == dp_size ({calc_dp})"
+            )
+        demand_candidates.append(calc_ppu)
+    argv_demand = _argv_parallel_demand(resolved.get("argv"), env=eff_env)
+    if argv_demand is not None:
+        argv_ppu, argv_dp, argv_dp_local = argv_demand
+        if argv_dp_local != argv_dp:
+            raise ValidationError(
+                f"single-node runner requires argv dp_size_local ({argv_dp_local}) == dp_size ({argv_dp})"
+            )
+        demand_candidates.append(argv_ppu)
+
+    eff_ppu_count = max(demand_candidates) if demand_candidates else None
     if (
         eff_max_devices is not None
-        and isinstance(ppu_count, int)
-        and not isinstance(ppu_count, bool)
-        and ppu_count > eff_max_devices
+        and eff_ppu_count is not None
+        and eff_ppu_count > eff_max_devices
     ):
         raise ValidationError(
-            f"recipe requires {ppu_count} devices, exceeding available job device budget ({eff_max_devices})"
+            f"recipe requires {eff_ppu_count} devices, exceeding available job device budget ({eff_max_devices})"
         )
 
 
