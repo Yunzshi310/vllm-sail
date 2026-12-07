@@ -160,15 +160,10 @@ _INSTALL_INFRA_ERROR_RE = re.compile(
     r"|connectionerror|connectionreseterror|connectionrefusederror"
     r"|readtimeouterror|connecttimeouterror|newconnectionerror|maxretryerror|timed out"
     r"|sslerror|proxyerror|failed to establish a new connection|urlopen error"
+    r"|could not find a version that satisfies"
     r"|no module named ['\"]?pip['\"]?|command not found"
     r"|\bkilled\b|\bsigkill\b"
     r")"
-)
-_PIP_NO_SATISFYING_VERSION_RE = re.compile(
-    r"(?i)could not find a version that satisfies[^\n]*"
-)
-_PIP_NON_EMPTY_FROM_VERSIONS_RE = re.compile(
-    r"(?i)\(from versions:\s*(?!none\s*\))[^)\s][^)]*\)"
 )
 _PIP_INTERNAL_TRACEBACK_RE = re.compile(
     r"(?i)(?:"
@@ -4085,12 +4080,7 @@ def _is_infra_process_failure(
     combined = f"{stderr}\n{stdout}"
     if _INSTALL_INFRA_ERROR_RE.search(combined) is not None:
         return True
-    if _PIP_INTERNAL_TRACEBACK_RE.search(combined) is not None:
-        return True
-    for m in _PIP_NO_SATISFYING_VERSION_RE.finditer(combined):
-        if _PIP_NON_EMPTY_FROM_VERSIONS_RE.search(m.group(0)) is None:
-            return True
-    return False
+    return _PIP_INTERNAL_TRACEBACK_RE.search(combined) is not None
 
 
 def _strip_pip_wrapper_lines(text: str) -> str:

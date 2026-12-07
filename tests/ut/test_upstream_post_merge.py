@@ -10893,11 +10893,13 @@ def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
 
     monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0)
 
-    # 1. `_is_infra_process_failure`: distinguish non-empty index candidates vs missing package/infra.
-    unsat_msg = (
+    # 1. `_is_infra_process_failure`: treat all unavailable-version pip diagnostics
+    #    (including valid floor bumps against a stale mirror) as infra errors while
+    #    preserving `ResolutionImpossible` dependency conflicts as candidate failures.
+    stale_mirror_msg = (
         "ERROR: Could not find a version that satisfies the requirement "
-        "numpy<2,>=2 (from versions: 1.26.4, 2.2.6)\n"
-        "ERROR: No matching distribution found for numpy<2,>=2\n"
+        "example>=2.0 (from versions: 1.0)\n"
+        "ERROR: No matching distribution found for example>=2.0\n"
     )
     none_msg = (
         "ERROR: Could not find a version that satisfies the requirement "
@@ -10911,12 +10913,18 @@ def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
     mixed_timeout_msg = (
         "WARNING: Retrying (Retry(total=4)) after connection broken by 'ReadTimeoutError': /simple/numpy/\n"
         "ERROR: Could not find a version that satisfies the requirement "
-        "numpy<2,>=2 (from versions: 1.26.4)\n"
+        "example>=2.0 (from versions: 1.0)\n"
     )
-    assert post_merge._is_infra_process_failure(1, unsat_msg, "") is False
+    resolution_conflict_msg = (
+        "ERROR: Cannot install example>=2.0 because these package versions have conflicting dependencies.\n"
+        "ERROR: ResolutionImpossible: for help visit "
+        "https://pip.pypa.io/en/latest/topics/dependency-resolution/#dealing-with-dependency-conflicts\n"
+    )
+    assert post_merge._is_infra_process_failure(1, stale_mirror_msg, "") is True
     assert post_merge._is_infra_process_failure(1, none_msg, "") is True
     assert post_merge._is_infra_process_failure(1, omitted_versions_msg, "") is True
     assert post_merge._is_infra_process_failure(1, mixed_timeout_msg, "") is True
+    assert post_merge._is_infra_process_failure(1, resolution_conflict_msg, "") is False
 
     # 2. End-to-end classification through `install_cpu_fast_check_deps` and `run_cpu_bisect_probe`.
     git_env = {
@@ -10930,17 +10938,18 @@ def test_pip_version_range_classification_and_cpu_bisect_sail_wheel(
     vllm_src = tmp_path / "vllm-range-src"
     (vllm_src / "requirements").mkdir(parents=True)
     (vllm_src / "requirements" / "common.txt").write_text(
-        "numpy<2,>=2\n", encoding="utf-8"
+        "example>=2.0\n", encoding="utf-8"
     )
     sail_root = tmp_path / "sail-range"
     (sail_root / "requirements").mkdir(parents=True)
     (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
 
     pip_cases = [
-        ("unsat_nonempty", unsat_msg, 1, "fail", 1),
+        ("stale_mirror_floor_bump", stale_mirror_msg, 2, "infra_error", 3),
         ("none_versions", none_msg, 2, "infra_error", 3),
         ("omitted_versions", omitted_versions_msg, 2, "infra_error", 3),
         ("mixed_timeout", mixed_timeout_msg, 2, "infra_error", 3),
+        ("resolution_conflict", resolution_conflict_msg, 1, "fail", 1),
     ]
     for label, err_txt, exp_rc, exp_status, exp_common_attempts in pip_cases:
         common_attempts = 0
@@ -11206,6 +11215,10 @@ if "install-cpu-deps" in args:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps({{"status": "fail", "stage": "wheel_build"}}), encoding="utf-8")
         raise SystemExit(1)
+    if mode == "stale_mirror_infra":
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({{"status": "infra_error", "stage": "wheel_build"}}), encoding="utf-8")
+        raise SystemExit(2)
     raise SystemExit(0)
 if args[:2] == ["-m", "pip"] and any("vllm-0.1.0" in a for a in args):
     raise SystemExit(1 if mode == "wheel_fail" else 0)
@@ -11220,6 +11233,7 @@ raise SystemExit(0)
     py_shim.chmod(0o755)
 
     for mode_name, exp_rc, exp_bisect, exp_cpu_check in (
+        ("stale_mirror_infra", 2, False, False),
         ("wheel_fail", 2, False, False),
         ("deps_fail", 1, True, False),
     ):
@@ -11260,7 +11274,7 @@ raise SystemExit(0)
         if exp_bisect:
             probe_cmd_val = bisect_calls[0][bisect_calls[0].index("--probe-cmd") + 1]
             assert "--sail-wheels-dir /tmp/post-merge-wheels/vllm-sail" in probe_cmd_val
-        if mode_name == "wheel_fail":
+        if mode_name in ("wheel_fail", "stale_mirror_infra"):
             res_meta = json.loads(
                 (cpu_dir / "cpu-result.json").read_text(encoding="utf-8")
             )
