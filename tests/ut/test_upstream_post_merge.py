@@ -11729,3 +11729,195 @@ raise SystemExit(1)
     assert "RuntimeError: silent json diagnostic" in silent_err
     assert "/home/runner" not in silent_err
     assert "target_signature=unspecified" in silent_err
+
+
+def test_cpu_deps_and_bisect_probe_upgrade_incompatible_scipy_after_numpy2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Upgrade stale scipy when container scipy.optimize hits NumPy 2 Inf ImportError."""
+    monkeypatch.setattr(post_merge, "_PIP_RETRY_BASE_S", 0.0, raising=False)
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "empty")
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "0")
+    constraint_file = tmp_path / "image-constraints.txt"
+    constraint_file.write_text("torch===2.13.0\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONSTRAINT", str(constraint_file))
+
+    sail_root = tmp_path / "sail"
+    (sail_root / "requirements").mkdir(parents=True)
+    (sail_root / "requirements" / "dev.txt").write_text("pytest\n", encoding="utf-8")
+    vllm_src = tmp_path / "vllm-src"
+    (vllm_src / "requirements").mkdir(parents=True)
+    (vllm_src / "requirements" / "common.txt").write_text("numpy\n", encoding="utf-8")
+
+    pip_log = tmp_path / "pip-calls.log"
+    state_file = tmp_path / "scipy-state.txt"
+    fake_py = tmp_path / "fake-py.sh"
+    fake_py.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+mode="$(cat "{state_file}")"
+if [[ "${{1:-}}" == "-c" && "${{2:-}}" == *"import scipy.optimize"* ]]; then
+  if [[ "$mode" == "ok" || "$mode" == "upgraded" ]]; then
+    exit 0
+  fi
+  if [[ "$mode" == "still_broken_reprobe_fail" ]]; then
+    echo "scipy=1.11.4 numpy=2.4.0: ImportError: cannot import name 'Inf' from 'numpy' at internal.t-head.cn" >&2
+    exit 10
+  fi
+  echo "scipy=1.11.4 numpy=2.4.0: ImportError: cannot import name 'Inf' from 'numpy'" >&2
+  exit 10
+fi
+if [[ "${{1:-}}" == "-m" && "${{2:-}}" == "pip" ]]; then
+  if [[ -z "${{PIP_CONSTRAINT:-}}" ]]; then
+    echo "PIP_CONSTRAINT lost" >&2
+    exit 1
+  fi
+  printf '%s\\n' "$*" >> "{pip_log}"
+  if [[ "$mode" == "broken_upgrade_infra" && "$*" == *"scipy>=1.14.1"* ]]; then
+    echo "ERROR: Could not install packages due to an OSError: Temporary failure in name resolution" >&2
+    exit 1
+  fi
+  if [[ "$mode" == "broken_fixable" && "$*" == *"scipy>=1.14.1"* ]]; then
+    printf 'upgraded' > "{state_file}"
+  fi
+  if [[ "$mode" == "still_broken_reprobe" && "$*" == *"scipy>=1.14.1"* ]]; then
+    printf 'still_broken_reprobe_fail' > "{state_file}"
+  fi
+  exit 0
+fi
+if [[ "${{1:-}}" == "-c" ]]; then
+  exit 0
+fi
+exec {sys.executable} "$@"
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    # 1. Compatible scipy/numpy -> zero extra pip upgrade calls
+    state_file.write_text("ok", encoding="utf-8")
+    out_ok = tmp_path / "deps-ok.json"
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_ok,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    calls_ok = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls_ok) == 2
+    assert not any("scipy>=1.14.1" in c for c in calls_ok)
+
+    # 2. Incompatible scipy + numpy>=2 -> install_cpu_fast_check_deps upgrades scipy & succeeds
+    pip_log.unlink()
+    state_file.write_text("broken_fixable", encoding="utf-8")
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_ok,
+            python_exe=str(fake_py),
+        )
+        == 0
+    )
+    calls_fixed = pip_log.read_text(encoding="utf-8").splitlines()
+    assert len(calls_fixed) == 3
+    assert (
+        calls_fixed[-1]
+        == "-m pip install -q --index-url https://mirrors.example/simple --upgrade scipy>=1.14.1"
+    )
+    assert state_file.read_text(encoding="utf-8") == "upgraded"
+
+    # 3. Same repair path executes in run_cpu_bisect_probe before pip install .
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.org",
+        "GIT_COMMITTER_EMAIL": "test@example.org",
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    bisect_repo = tmp_path / "bisect-scipy-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(bisect_repo)], check=True)
+    (bisect_repo / "requirements").mkdir(parents=True)
+    (bisect_repo / "requirements" / "common.txt").write_text(
+        "numpy\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(bisect_repo), "add", "."], check=True)
+    subprocess.run(
+        ["git", "-C", str(bisect_repo), "commit", "-qm", "init"],
+        check=True,
+        env=git_env,
+    )
+    cand_sha = subprocess.check_output(
+        ["git", "-C", str(bisect_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    pip_log.unlink()
+    state_file.write_text("broken_fixable", encoding="utf-8")
+    bisect_out = tmp_path / "bisect-scipy-ok.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(post_merge, "run_sdk_cpu_fast_check", lambda **_kw: 0)
+        rc_bisect = post_merge.run_cpu_bisect_probe(
+            vllm_repo=bisect_repo,
+            sail_root=sail_root,
+            candidate_sha=cand_sha,
+            verified_pin=cand_sha,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=bisect_out,
+            python_exe=str(fake_py),
+        )
+    assert rc_bisect == 0
+    calls_bisect = pip_log.read_text(encoding="utf-8").splitlines()
+    assert any("--upgrade scipy>=1.14.1" in c for c in calls_bisect)
+
+    # 4a. Failed scipy upgrade classifies infra_error & emits sanitized stderr + JSON
+    state_file.write_text("broken_upgrade_infra", encoding="utf-8")
+    out_infra = tmp_path / "deps-scipy-infra.json"
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_infra,
+            python_exe=str(fake_py),
+        )
+        == 2
+    )
+    infra_err = capsys.readouterr().err
+    infra_payload = json.loads(out_infra.read_text(encoding="utf-8"))
+    assert infra_payload["status"] == "infra_error"
+    assert infra_payload["stage"] == "wheel_build"
+    assert "Temporary failure in name resolution" in infra_err
+    assert "Temporary failure in name resolution" in infra_payload["error_summary"]
+
+    # 4b. Post-upgrade probe still failing returns rc=1 & redacted diagnostics
+    state_file.write_text("still_broken_reprobe", encoding="utf-8")
+    out_reprobe = tmp_path / "deps-scipy-reprobe-fail.json"
+    capsys.readouterr()
+    assert (
+        post_merge.install_cpu_fast_check_deps(
+            vllm_src=vllm_src,
+            sail_root=sail_root,
+            pip_index_url="https://mirrors.example/simple",
+            output_json=out_reprobe,
+            python_exe=str(fake_py),
+        )
+        == 1
+    )
+    reprobe_err = capsys.readouterr().err
+    reprobe_raw = out_reprobe.read_text(encoding="utf-8")
+    reprobe_payload = json.loads(reprobe_raw)
+    assert reprobe_payload["status"] == "fail"
+    assert "t-head.cn" not in reprobe_err and "t-head.cn" not in reprobe_raw
+    assert (
+        "ImportError: cannot import name 'Inf' from 'numpy'"
+        in reprobe_payload["error_summary"]
+    )
+    post_merge.assert_zero_sensitive_leaks(reprobe_err)
+    post_merge.assert_zero_sensitive_leaks(reprobe_raw)
