@@ -24,9 +24,9 @@ on:
         type: boolean
         default: false
       diagnostics_mode:
-        description: Diagnostics mode (blank retains full logs; public redacts console and artifacts)
+        description: Diagnostics mode (default public redacts console and artifacts; pass raw only for trusted non-public debugging)
         type: string
-        default: ""
+        default: "public"
     outputs:
       image:
         description: Build image recorded for downstream tests

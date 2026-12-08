@@ -23,29 +23,16 @@ concurrency:
 jobs:
   validate:
     name: Recipe validate & command diff
-    runs-on: sail-cluster
+    runs-on: ubuntu-slim
     timeout-minutes: 10
-    container:
-      image: ghcr.io/actions/actions-runner:latest
-    defaults:
-      run:
-        shell: bash
-    env:
-      PIP_INDEX_URL: https://mirrors.aliyun.com/pypi/simple/
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install PyYAML
-        run: |
-          python -m pip install --no-cache-dir PyYAML ||
-            NO_PROXY='*' no_proxy='*' python -m pip install --no-cache-dir PyYAML
+        run: python3 -m pip install --no-cache-dir --break-system-packages PyYAML==6.0.3
 
       - name: Validate PPU recipes, matrix doc, and render Resolved Command Diff
         env:

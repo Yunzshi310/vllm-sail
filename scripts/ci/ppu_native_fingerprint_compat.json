@@ -1,6 +1,6 @@
 {
   ".github/workflows/_ppu-build.yaml": {
-    "current": "c895f76c87f2ffdc739eb76c5e99101f05d4d07e6053e9dc8f9efdf1afcead90",
+    "current": "290814e10c6e17110d3c4dcf13b0b3cceee70cab9c8cca8b81cb952ed5e63fa0",
     "previous": "d793ed4a732d5eb6115a6e00a1294258bf42d832fba87e3eba8351a1e4d9ac88"
   },
   "scripts/ci/build_ppu_wheels.sh": {
