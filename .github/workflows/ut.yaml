@@ -95,7 +95,7 @@ jobs:
       - name: Install CPU-only test tooling
         run: |
           set -euo pipefail
-          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
+          env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY -u PIP_PROXY \
             python -m pip install --no-cache-dir -r requirements/dev.txt || \
             python -m pip install --no-cache-dir -r requirements/dev.txt
       - name: Require CPU test toolchain

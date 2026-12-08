@@ -1474,7 +1474,8 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     assert len(install_runs) == 1
     install_run = install_runs[0]
     assert " ".join(install_run.replace("\\\n", " ").split()) == (
-        "set -euo pipefail env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY "
+        "set -euo pipefail "
+        "env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY -u PIP_PROXY "
         "python -m pip install --no-cache-dir -r requirements/dev.txt || "
         "python -m pip install --no-cache-dir -r requirements/dev.txt"
     )
@@ -1644,6 +1645,72 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
             env={**os.environ, "CPU_RESULT": result},
         )
         assert (process.returncode == 0) == (result == "success"), result
+
+
+def test_ut_install_step_bypasses_all_proxy_vars_before_fallback(tmp_path):
+    pytest.importorskip("pip")
+    job = workflow("ut.yaml")["jobs"]["cpu-unit-tests"]
+    script = next(
+        step["run"]
+        for step in job["steps"]
+        if step.get("name") == "Install CPU-only test tooling"
+    )
+    keys = (
+        "http_proxy",
+        "https_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "PIP_PROXY",
+    )
+    proxy_env = {key: f"http://proxy.invalid:{i}" for i, key in enumerate(keys, 8000)}
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.write_text(
+        f"#!{sys.executable}\n"
+        + textwrap.dedent("""\
+            import json
+            import os
+            import sys
+            from pathlib import Path
+            from pip._internal.network.session import PipSession
+
+            env = {k: v for k, v in os.environ.items() if k.lower().endswith("_proxy")}
+            with PipSession() as session:
+                settings = session.merge_environment_settings(
+                    os.environ["PIP_INDEX_URL"], {}, None, None, None
+                )
+            log = Path(os.environ["CALL_LOG"])
+            rc = json.loads(os.environ["EXIT_CODES"])[1 if log.exists() else 0]
+            with log.open("a") as out:
+                print(json.dumps({"env": env, "proxies": settings["proxies"]}), file=out)
+            sys.exit(rc)
+            """)
+    )
+    python.chmod(0o755)
+
+    for exit_codes in [(0,), (1, 0), (7, 7)]:
+        log = tmp_path / f"calls-{exit_codes[0]}.jsonl"
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={
+                **proxy_env,
+                "PATH": f"{bin_dir}{os.pathsep}{os.defpath}",
+                "PIP_INDEX_URL": job["env"]["PIP_INDEX_URL"],
+                "CALL_LOG": str(log),
+                "EXIT_CODES": json.dumps(exit_codes),
+            },
+        )
+        assert result.returncode == exit_codes[-1]
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert len(calls) == len(exit_codes)
+        assert calls[0] == {"env": {}, "proxies": {}}
+        if len(calls) == 2:
+            assert calls[1]["env"] == proxy_env
+            assert calls[1]["proxies"]["https"] == proxy_env["https_proxy"]
 
 
 def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attempt():
