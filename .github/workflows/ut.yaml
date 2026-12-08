@@ -235,8 +235,13 @@ jobs:
     name: CPU UT
     needs: [cpu-unit-tests]
     if: always()
-    runs-on: ubuntu-slim
+    runs-on: sail-cluster
     timeout-minutes: 5
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Require CPU unit tests to pass
         env:

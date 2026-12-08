@@ -1482,7 +1482,9 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     assert gate["name"] == "CPU UT"
     assert gate["needs"] == ["cpu-unit-tests"]
     assert gate["if"] == "always()"
-    assert gate["runs-on"] == "ubuntu-slim"
+    assert gate["runs-on"] == "sail-cluster"
+    assert gate["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert gate["defaults"] == {"run": {"shell": "bash"}}
     assert gate["timeout-minutes"] == 5
     step = gate["steps"][0]
     assert step["env"]["CPU_RESULT"] == "${{ needs.cpu-unit-tests.result }}"
