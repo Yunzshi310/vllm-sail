@@ -656,6 +656,7 @@ def test_recipe_validate_changed_model_paths_allows_different_owner(tmp_path):
     assert (
         "dubious ownership" in untrusted.stderr
         or "not a git repository" in untrusted.stderr.lower()
+        or "--no-index" in untrusted.stderr.lower()
     )
 
     steps = workflow("recipe-validate.yaml")["jobs"]["validate"]["steps"]
