@@ -83,8 +83,11 @@ on all four Python versions (3.10–3.13) passing on the PR merge ref; it does
 not wait for `/ci run`.
 
 An authorized [`/ci run`](../../.github/workflows/ppu-pr-ci.yaml) runs the PPU
-hardware lanes on the PR head and reports a separate `PPU CI` status. It skips
-the PPU stages when changes do not affect PPU runtime, builds or recipes.
+hardware lanes on the PR head and reports a separate `PPU CI` status. For PRs
+targeting `main` or `master`, `/ci run` skips the duplicate `CPU UT` job; PRs
+targeting other branches (such as release branches) still run `CPU UT` inside
+`/ci run`. It skips the PPU stages when changes do not affect PPU runtime,
+builds or recipes.
 
 | Job | Environment and checks | Failure handling |
 | --- | --- | --- |

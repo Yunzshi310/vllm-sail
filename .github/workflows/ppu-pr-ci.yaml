@@ -36,6 +36,8 @@ jobs:
       pull-requests: read
       statuses: write
     outputs:
+      pr_head_ref: ${{ steps.validate.outputs.pr_head_ref }}
+      run_cpu: ${{ steps.validate.outputs.run_cpu }}
       skip_ppu: ${{ steps.validate.outputs.skip_ppu }}
       existing_build_run_id: ${{ steps.validate.outputs.existing_build_run_id }}
       wheel_source_sha: ${{ steps.validate.outputs.wheel_source_sha }}
@@ -55,6 +57,17 @@ jobs:
           CI_TRUSTED_USERS: ${{ vars.CI_TRUSTED_USERS }}
         run: python3 -m scripts.ci.ppu_ci_command validate
 
+  cpu:
+    needs: validate
+    if: needs.validate.outputs.run_cpu == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ut.yaml
+    with:
+      pr_head_sha: ${{ inputs.head_sha }}
+      pr_number: ${{ inputs.pr_number }}
+      pr_head_ref: ${{ needs.validate.outputs.pr_head_ref }}
+
   ppu:
     needs: validate
     permissions:
@@ -72,7 +85,7 @@ jobs:
       upstream_reuse_only: ${{ needs.validate.outputs.upstream_reuse_only == 'true' }}
 
   report:
-    needs: [validate, ppu]
+    needs: [validate, cpu, ppu]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 5

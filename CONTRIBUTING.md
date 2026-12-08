@@ -120,11 +120,14 @@ Python 3.10–3.13 and gates the PR with a single `CPU UT` check, independently
 of `/ci run`.
 
 An authorized [`/ci run`](.github/workflows/ppu-pr-ci.yaml) runs the PPU
-hardware lanes and reports `PPU CI`. It skips the PPU stages when the changes
-do not affect PPU runtime, builds or recipes. `CPU UT` selects tests that need
-no torch, vLLM, upstream checkout or device. `PPU pin UT` selects the remaining
-source, runtime and device tests with the exact upstream checkout prepared.
-The selections do not overlap and together cover the UT directory.
+hardware lanes and reports `PPU CI`. For PRs targeting `main` or `master`,
+`/ci run` skips the duplicate `CPU UT` job; PRs targeting other branches (such as
+release branches) still run `CPU UT` inside `/ci run`. `/ci run` skips the PPU
+stages when the changes do not affect PPU runtime, builds or recipes. `CPU UT`
+selects tests that need no torch, vLLM, upstream checkout or device. `PPU pin UT`
+selects the remaining source, runtime and device tests with the exact upstream
+checkout prepared. The selections do not overlap and together cover the UT
+directory.
 
 For PRs targeting the default branch, a complete diff limited to
 `tests/upstream_reuse/REUSE_MANIFEST.toml` and JSON fixtures under

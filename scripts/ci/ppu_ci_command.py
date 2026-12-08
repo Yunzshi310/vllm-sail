@@ -21,7 +21,7 @@ WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
+    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
     ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
     ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
     "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
@@ -628,19 +628,21 @@ class Controller:
         mode, build, source = ("skip", "", "") if skip else (reused or ("none", "", ""))
         print(f"Wheel reuse: mode={mode}, run={build}, source={source}")
         existing = build if mode == "full" else ""
+        run_cpu = pr["base"]["ref"] not in {"main", "master"}
         with open(self.env["GITHUB_OUTPUT"], "a") as out:
             out.write(
-                f"skip_ppu={str(skip).lower()}\n"
-                f"existing_build_run_id={existing}\nwheel_source_sha={source}\n"
-                f"run_all_tests={str(run_all).lower()}\nchanged_files={cjson}\n"
-                f"upstream_reuse_only={str(upstream_reuse_only).lower()}\n"
+                f"pr_head_ref={pr['head']['ref']}\nrun_cpu={str(run_cpu).lower()}\n"
+                f"skip_ppu={str(skip).lower()}\nexisting_build_run_id={existing}\n"
+                f"wheel_source_sha={source}\nrun_all_tests={str(run_all).lower()}\n"
+                f"changed_files={cjson}\nupstream_reuse_only={str(upstream_reuse_only).lower()}\n"
             )
 
     def report(self):
         inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
         outputs = needs.get("validate", {}).get("outputs", {})
         reuse_only = outputs.get("upstream_reuse_only") == "true"
-        expected = {"validate": "success", "ppu": "success"}
+        cpu_expected = "success" if outputs.get("run_cpu") == "true" else "skipped"
+        expected = {"validate": "success", "cpu": cpu_expected, "ppu": "success"}
         results = {stage: needs.get(stage, {}).get("result") for stage in expected}
         state, description = "success", "Passed"
         if "cancelled" in results.values():
