@@ -7679,9 +7679,35 @@ def _ensure_scipy_numpy_compat(
             timeout=60,
         )
 
+    def _fail_compat(raw_diag: str, *, is_infra: bool) -> int:
+        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+            raw_diag,
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+        )
+        _write_probe_result(
+            output_json,
+            status="infra_error" if is_infra else "fail",
+            stage="wheel_build",
+            target_signature="VLLM_TARGET_DEVICE=empty",
+            is_public_plugin_interface=True,
+            error_summary=err_sum,
+            traceback_excerpt=tb_excerpt,
+        )
+        return 2 if is_infra else 1
+
     probe = _run_probe()
-    if probe.returncode != 10:
+    if probe.returncode == 0:
         return 0
+    if probe.returncode != 10:
+        is_infra = _is_infra_process_failure(
+            probe.returncode, probe.stderr, probe.stdout
+        )
+        return _fail_compat(
+            (probe.stderr + "\n" + probe.stdout).strip()
+            or f"ERROR: scipy/numpy compatibility probe exited with rc={probe.returncode}",
+            is_infra=is_infra,
+        )
 
     up_cmd = [py_exe, "-m", "pip", "install", "-q"]
     if eff_idx:
@@ -7697,41 +7723,22 @@ def _ensure_scipy_numpy_compat(
         is_infra = _is_infra_process_failure(
             up_proc.returncode, up_proc.stderr, up_proc.stdout
         )
-        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+        return _fail_compat(
             (up_proc.stderr + "\n" + up_proc.stdout).strip()
             or f"ERROR: pip install --upgrade {_SCIPY_NUMPY_MIN_SPEC} exited with rc={up_proc.returncode}",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
+            is_infra=is_infra,
         )
-        _write_probe_result(
-            output_json,
-            status="infra_error" if is_infra else "fail",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
-            is_public_plugin_interface=True,
-            error_summary=err_sum,
-            traceback_excerpt=tb_excerpt,
-        )
-        return 2 if is_infra else 1
 
     reprobe = _run_probe()
-    if reprobe.returncode == 10:
-        err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
+    if reprobe.returncode != 0:
+        is_infra = reprobe.returncode != 10 and _is_infra_process_failure(
+            reprobe.returncode, reprobe.stderr, reprobe.stdout
+        )
+        return _fail_compat(
             (reprobe.stderr + "\n" + reprobe.stdout).strip()
-            or "ERROR: scipy.optimize import remained incompatible after scipy upgrade",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
+            or f"ERROR: scipy/numpy post-upgrade probe exited with rc={reprobe.returncode}",
+            is_infra=is_infra,
         )
-        _write_probe_result(
-            output_json,
-            status="fail",
-            stage="wheel_build",
-            target_signature="VLLM_TARGET_DEVICE=empty",
-            is_public_plugin_interface=True,
-            error_summary=err_sum,
-            traceback_excerpt=tb_excerpt,
-        )
-        return 1
     return 0
 
 
