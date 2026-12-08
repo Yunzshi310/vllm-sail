@@ -1291,11 +1291,21 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     assert setup["with"] == {"python-version": "${{ matrix.python-version }}"}
     prepare = cpu["steps"][cpu["steps"].index(setup) + 1]
     assert prepare["name"] == "Ensure C++ and CMake host toolchain"
-    before, guarded = prepare["run"].split("if ! command -v c++ >/dev/null 2>&1; then")
-    missing_cpp, after = guarded.split("\nfi\n", 1)
-    assert "/usr/bin/apt-get install -y --no-install-recommends g++" in missing_cpp
+    apt_guard = (
+        "if ! command -v c++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1"
+        " || ! command -v cmake >/dev/null 2>&1; then"
+    )
+    before, guarded = prepare["run"].split(apt_guard)
+    assert before.index("/etc/ld.so.conf.d/setup-python.conf") < before.index(
+        "/usr/sbin/ldconfig"
+    )
+    missing_tools, after = guarded.split("\nfi\n", 1)
+    install = "/usr/bin/apt-get install -y --no-install-recommends g++ make cmake"
+    assert missing_tools.count(install) == 2
     assert "apt-get" not in before + after
 
+    assert ">= (3, 26)" in after
+    assert 'if [ "$need_cmake" -eq 1 ]; then' in after
     assert 'tool_dir="$(mktemp -d ' in after
     assert 'python -m venv "$tool_dir/venv"' in after
     assert 'ln -s "$tool_dir/venv/bin/cmake" "$tool_dir/bin/cmake"' in after
@@ -1319,6 +1329,9 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     require = next(
         s for s in cpu["steps"] if s.get("name") == "Require CPU test toolchain"
     )
+    assert 'for tool in ("cmake", "c++", "make"):' in require["run"]
+    assert '[sys.executable, "-c",' in require["run"]
+    assert 'env={"PATH": os.defpath}' in require["run"]
     for package in ("torch", "vllm"):
         assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
     pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
@@ -1334,14 +1347,31 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
         if step.get("if") == "matrix.python-version != '3.11'"
     )
     command = (
-        'python -m pytest tests/ut -q -rs -m "not upstream_source and '
+        'python - -m pytest tests/ut -q -rs -m "not upstream_source and '
         'not requires_runtime and not ppu and not cap80 and not cap89"'
     )
-    assert plain_step["run"] == command
-    assert cov_step["run"] == (
-        command
-        + " --cov=vllm_sail --cov-branch --cov-report=term-missing --cov-report=xml"
+    plain_header, wrapper = plain_step["run"].split("\n", 1)
+    cov_header, cov_wrapper = cov_step["run"].split("\n", 1)
+    assert plain_header == f"{command} <<'PY'"
+    assert cov_header == (
+        f"{command} --cov=vllm_sail --cov-branch --cov-report=term-missing"
+        " --cov-report=xml <<'PY'"
     )
+    assert cov_wrapper == wrapper
+    assert wrapper.endswith("\nPY\n")
+    wrapper_body = wrapper.removesuffix("PY\n")
+    assert "libc.prctl(36, 1, 0, 0, 0)" in wrapper_body
+    assert "os.waitpid(-1, 0)" in wrapper_body
+    assert "proc.poll()" not in wrapper_body
+    for exit_code in (0, 7):
+        result = subprocess.run(
+            [sys.executable, "-", "-c", f"import sys; sys.exit({exit_code})"],
+            input=wrapper_body,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == exit_code
+
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )

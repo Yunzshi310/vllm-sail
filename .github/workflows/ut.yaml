@@ -55,7 +55,15 @@ jobs:
       - name: Ensure C++ and CMake host toolchain
         run: |
           set -euo pipefail
-          if ! command -v c++ >/dev/null 2>&1; then
+          if [ -n "${pythonLocation:-}" ] && [ -d "${pythonLocation}/lib" ]; then
+            ld_prefix=()
+            if [ "$(id -u)" -ne 0 ]; then
+              ld_prefix=(/usr/bin/sudo -n)
+            fi
+            printf '%s\n' "${pythonLocation}/lib" | "${ld_prefix[@]}" /usr/bin/tee /etc/ld.so.conf.d/setup-python.conf >/dev/null
+            "${ld_prefix[@]}" /usr/sbin/ldconfig
+          fi
+          if ! command -v c++ >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1 || ! command -v cmake >/dev/null 2>&1; then
             apt_prefix=()
             if [ "$(id -u)" -ne 0 ]; then
               apt_prefix=(/usr/bin/sudo -n)
@@ -63,9 +71,9 @@ jobs:
             "${apt_prefix[@]}" /usr/bin/apt-get update -qq || \
               env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
                 "${apt_prefix[@]}" /usr/bin/apt-get update -qq
-            "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++ || \
+            "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++ make cmake || \
               env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
-                "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++
+                "${apt_prefix[@]}" /usr/bin/apt-get install -y --no-install-recommends g++ make cmake
           fi
           need_cmake=1
           if command -v cmake >/dev/null 2>&1; then
@@ -90,10 +98,17 @@ jobs:
         run: |
           python - <<'PY'
           import importlib.util
+          import os
           import subprocess
+          import sys
 
-          for tool in ("cmake", "c++"):
+          for tool in ("cmake", "c++", "make"):
               subprocess.run([tool, "--version"], check=True)
+          subprocess.run(
+              [sys.executable, "-c", "import sys; assert sys.version_info >= (3, 10)"],
+              env={"PATH": os.defpath},
+              check=True,
+          )
           version = subprocess.check_output(["cmake", "--version"], text=True).split()[2]
           assert tuple(map(int, version.split(".")[:2])) >= (3, 26), version
           assert importlib.util.find_spec("torch") is None, "torch must not be installed in bare CPU UT"
@@ -101,16 +116,98 @@ jobs:
           PY
       - name: Run bare CPU unit tests (with coverage)
         if: matrix.python-version == '3.11'
-        run: >-
-          python -m pytest tests/ut -q -rs
-          -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89"
-          --cov=vllm_sail --cov-branch --cov-report=term-missing
-          --cov-report=xml
+        run: |
+          python - -m pytest tests/ut -q -rs -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89" --cov=vllm_sail --cov-branch --cov-report=term-missing --cov-report=xml <<'PY'
+          import ctypes
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          libc = ctypes.CDLL(None, use_errno=True)
+          if sys.platform.startswith("linux") and libc.prctl(36, 1, 0, 0, 0) != 0:
+              raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+
+          proc = subprocess.Popen([sys.executable, *sys.argv[1:]])
+
+          def _forward(signum, _frame):
+              try:
+                  os.kill(proc.pid, signum)
+              except ProcessLookupError:
+                  pass
+
+          for sig in (signal.SIGTERM, signal.SIGINT):
+              signal.signal(sig, _forward)
+
+          rc = 1
+          while True:
+              try:
+                  pid, status = os.waitpid(-1, 0)
+              except InterruptedError:
+                  continue
+              except ChildProcessError:
+                  break
+              if pid == proc.pid:
+                  rc = os.waitstatus_to_exitcode(status)
+                  break
+
+          while True:
+              try:
+                  pid, _ = os.waitpid(-1, os.WNOHANG)
+              except ChildProcessError:
+                  break
+              if pid == 0:
+                  break
+
+          sys.exit(rc)
+          PY
       - name: Run bare CPU unit tests
         if: matrix.python-version != '3.11'
-        run: >-
-          python -m pytest tests/ut -q -rs
-          -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89"
+        run: |
+          python - -m pytest tests/ut -q -rs -m "not upstream_source and not requires_runtime and not ppu and not cap80 and not cap89" <<'PY'
+          import ctypes
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          libc = ctypes.CDLL(None, use_errno=True)
+          if sys.platform.startswith("linux") and libc.prctl(36, 1, 0, 0, 0) != 0:
+              raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
+
+          proc = subprocess.Popen([sys.executable, *sys.argv[1:]])
+
+          def _forward(signum, _frame):
+              try:
+                  os.kill(proc.pid, signum)
+              except ProcessLookupError:
+                  pass
+
+          for sig in (signal.SIGTERM, signal.SIGINT):
+              signal.signal(sig, _forward)
+
+          rc = 1
+          while True:
+              try:
+                  pid, status = os.waitpid(-1, 0)
+              except InterruptedError:
+                  continue
+              except ChildProcessError:
+                  break
+              if pid == proc.pid:
+                  rc = os.waitstatus_to_exitcode(status)
+                  break
+
+          while True:
+              try:
+                  pid, _ = os.waitpid(-1, os.WNOHANG)
+              except ChildProcessError:
+                  break
+              if pid == 0:
+                  break
+
+          sys.exit(rc)
+          PY
       - name: Upload coverage
         if: matrix.python-version == '3.11'
         uses: codecov/codecov-action@v5
