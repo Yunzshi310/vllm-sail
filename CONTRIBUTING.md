@@ -110,8 +110,10 @@ acknowledgement.
 The on-demand workflow is dispatched from the default branch and reports the
 `PPU CI` commit status on the tested head, with links and attempt numbers. PR
 code runs with read-only permissions, no inherited secrets, disabled cache
-access and an explicitly verified checkout SHA. Authorization and reporting
-run separately on GitHub-hosted runners using default-branch code.
+access and an explicitly verified checkout SHA. Authorization and reporting use
+default-branch code, separate from PR code. Approval notifications stay on
+GitHub-hosted runners; command handling, validation and reporting run in
+isolated containers on `sail-cluster`.
 
 The Python 3.10–3.13 CPU matrix and PPU pin-UT lane run through the same
 authorized `/ci run`; opening or updating a PR does not start them. CPU UT
