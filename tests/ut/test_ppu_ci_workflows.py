@@ -570,6 +570,113 @@ def test_sha_verification_allows_different_owner_but_rejects_wrong_sha(
         assert not result.stderr
 
 
+def _different_owner_env(cwd, *git_options):
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "safe.directory",
+        "GIT_CONFIG_VALUE_0": "",
+    }
+    untrusted = subprocess.run(
+        ["git", *git_options, "rev-parse", "HEAD"],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert untrusted.returncode != 0
+    assert "dubious ownership" in untrusted.stderr
+    return env
+
+
+def test_pr_nightly_candidate_sha_check_allows_different_owner_and_rejects_wrong_sha(
+    tmp_path,
+):
+    candidate = tmp_path / "candidate"
+    subprocess.run(["git", "init", "-q", str(candidate)], check=True)
+    sha = "a" * 40
+    (candidate / ".git" / "HEAD").write_text(sha + "\n")
+    env = _different_owner_env(tmp_path, "-C", "candidate")
+
+    steps = workflow("ppu-pr-nightly.yaml")["jobs"]["select"]["steps"]
+    run = next(step["run"] for step in steps if step.get("id") == "select")
+    verify = run[: run.index("python3 -m scripts.ci.ppu_pr_nightly")]
+    assert "safe.directory" in verify
+    for expected, returncode in ((sha, 0), ("b" * 40, 1)):
+        result = subprocess.run(
+            ["bash", "-e", "-c", verify],
+            cwd=tmp_path,
+            env={**env, "HEAD_SHA": expected},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == returncode, result.stderr
+        assert not result.stderr
+
+
+def test_recipe_validate_changed_model_paths_allows_different_owner(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("commit", "--allow-empty", "--no-gpg-sign", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+    recipe_path = "tests/ppu/recipes/demo.yaml"
+    (repo / recipe_path).parent.mkdir(parents=True)
+    (repo / recipe_path).write_text("name: demo\n")
+    git("add", recipe_path)
+    git("commit", "--no-gpg-sign", "-qm", "add demo recipe")
+
+    env = {**_different_owner_env(repo), "BASE_SHA": base_sha}
+    untrusted = subprocess.run(
+        [
+            "git",
+            "diff",
+            "--name-only",
+            f"{base_sha}...HEAD",
+            "--",
+            "tests/ppu/recipes",
+            "tests/ppu/policy",
+            "tests/e2e/models",
+        ],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert untrusted.returncode != 0
+    # Some Git versions treat an untrusted repo as absent and fall back to --no-index.
+    assert (
+        "dubious ownership" in untrusted.stderr
+        or "not a git repository" in untrusted.stderr.lower()
+    )
+
+    steps = workflow("recipe-validate.yaml")["jobs"]["validate"]["steps"]
+    run = next(
+        step["run"] for step in steps if "ppu_recipe.py diff" in step.get("run", "")
+    )
+    block = re.search(r'^repo_dir=.*?^changed_model_paths=.*?\)"$', run, re.M | re.S)
+    assert block is not None
+    assert "safe.directory" in block[0]
+    command = block[0] + '\nprintf "%s\\n" "$changed_model_paths"'
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", command],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{recipe_path}\n"
+
+
 def test_pr_pipeline_structure():
     config = workflow("ppu-build-and-test.yaml")
     assert set(config[True]) == {"workflow_call", "pull_request"}

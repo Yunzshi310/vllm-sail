@@ -113,7 +113,8 @@ jobs:
           CASE_ID: ${{ inputs.case_id }}
           RECIPE_ENABLED: ${{ vars.PPU_RECIPE_PUBLIC_ENABLED }}
         run: |
-          test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
+          candidate_dir="$(realpath candidate)"
+          test "$(git -c safe.directory="$candidate_dir" -C "$candidate_dir" rev-parse HEAD)" = "$HEAD_SHA"
           python3 -m scripts.ci.ppu_pr_nightly select candidate "$CASE_ID" "$RECIPE_ENABLED" >> "$GITHUB_OUTPUT"
 
   build:

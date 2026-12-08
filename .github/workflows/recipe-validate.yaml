@@ -78,7 +78,8 @@ jobs:
             --only-when-changed \
             --include-signoff-hint >> "$GITHUB_STEP_SUMMARY"
 
-          changed_model_paths="$(git diff --name-only "${BASE_SHA}...HEAD" -- \
+          repo_dir="$(realpath "$PWD")"
+          changed_model_paths="$(git -c safe.directory="$repo_dir" -C "$repo_dir" diff --name-only "${BASE_SHA}...HEAD" -- \
             tests/ppu/recipes tests/ppu/policy tests/e2e/models)"
           if [ -n "$changed_model_paths" ]; then
             echo "::notice title=Model Recipe Sign-off Checklist::Model recipe/policy/E2E paths changed. Complete the 3-item Model Recipe Sign-off checklist in .github/pull_request_template.md (see tests/ppu/AUTHORING.md)."
