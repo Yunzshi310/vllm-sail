@@ -82,12 +82,32 @@ def test_control_jobs_only_execute_trusted_code(name, job_id, ref):
         )
 
 
-def test_ppu_jobs_use_hosted_build_and_self_hosted_runtime_runners():
-    assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "ubuntu-24.04"
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.y*ml")), ids=lambda p: p.name)
+def test_workflow_runner_policy(path):
+    for job_id, job in workflow(path.name)["jobs"].items():
+        labels = job.get("runs-on", [])  # Reusable workflow calls have no runner.
+        if isinstance(labels, dict):
+            labels = labels.get("labels", [])
+        if isinstance(labels, str):
+            labels = [labels]
+        if path.name != "ut.yaml":
+            assert not {"ubuntu-latest", "ubuntu-24.04"}.intersection(labels), job_id
+        if "ubuntu-slim" in labels:
+            assert 0 < job.get("timeout-minutes", 0) <= 15, job_id
+            assert not any(
+                step.get("uses", "").startswith("actions/setup-python@")
+                for step in job["steps"]
+            ), job_id
+
+
+def test_ppu_jobs_use_cluster_builds_and_slim_preparation():
+    assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "sail-cluster"
     assert (
-        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"]
-        == "ubuntu-latest"
+        workflow("_ppu-model-tests.yaml")["jobs"]["prepare"]["runs-on"] == "ubuntu-slim"
     )
+    canary = workflow("upstream-canary.yaml")["jobs"]["cpu-fast-check"]
+    assert canary["runs-on"] == "sail-cluster"
+    assert canary["env"]["MAX_JOBS"] == canary["env"]["CARGO_BUILD_JOBS"] == "16"
     assert (
         workflow("_ppu-ops-tests.yaml")["jobs"]["ops-tests"]["runs-on"] == "8-ppu-m890p"
     )
@@ -421,7 +441,7 @@ def test_pr_pipeline_structure():
         "gate",
     }
     runtime = jobs["runtime-image"]
-    assert runtime["runs-on"] == "ubuntu-latest"
+    assert runtime["runs-on"] == "ubuntu-slim"
     assert runtime["timeout-minutes"] == 10
     assert "!inputs.skip_ppu" in runtime["if"]
     assert runtime["outputs"] == {
@@ -462,7 +482,7 @@ def test_pr_pipeline_structure():
     ]
     assert "always()" in jobs["gate"]["if"]
     assert "ci-preview" in jobs["gate"]["if"]
-    assert jobs["gate"]["runs-on"] == "ubuntu-latest"
+    assert jobs["gate"]["runs-on"] == "ubuntu-slim"
     gate = jobs["gate"]["steps"][0]
     assert gate["env"] == {
         "JOB_RESULTS": "${{ toJSON(needs) }}",
@@ -2107,12 +2127,11 @@ def test_accuracy_nightly_routes_selected_models(
 
 def test_nightly_select_installs_recipe_dependencies_when_enabled():
     steps = workflow("ppu-accuracy-nightly.yaml")["jobs"]["select"]["steps"]
-    for step in steps:
-        if (
-            step.get("uses", "").startswith("actions/setup-python@")
-            or step.get("name") == "Install Recipe selector dependency"
-        ):
-            assert step["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
+    install = next(
+        s for s in steps if s.get("name") == "Install Recipe selector dependency"
+    )
+    assert install["if"] == "vars.PPU_RECIPE_PUBLIC_ENABLED == 'true'"
+    assert "PyYAML==6.0.3" in install["run"]
 
 
 def test_light_perf_artifact_upload_precedes_failed_verdict():
@@ -4717,10 +4736,6 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
                 assert int(kv["queue_s"]) > 0
 
 
-def test_ppu_gate_avoids_hosted_runner_queue_except_when_skip_ppu_is_set(build_jobs):
-    assert build_jobs["gate"]["runs-on"] == "ubuntu-latest"
-
-
 def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
     cfg = workflow("recipe-validate.yaml")
     assert cfg["permissions"] == {"contents": "read"}
@@ -4758,7 +4773,10 @@ def test_recipe_validate_workflow_runs_guardrails_and_command_diff(tmp_path):
         assert not _matches_pr_paths(should_skip), should_skip
 
     job = cfg["jobs"]["validate"]
-    assert job["runs-on"] == "ubuntu-latest"
+    assert job["runs-on"] == "sail-cluster"
+    assert job["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert job["defaults"]["run"]["shell"] == "bash"
+    assert job["env"]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
     checkout = checkouts(job)[0]
     assert checkout["with"]["fetch-depth"] == 0
     assert checkout["with"]["persist-credentials"] is False
@@ -5521,8 +5539,8 @@ def test_ppu_host_python36_compatibility_for_fast_sanity_preflight_and_gate(
 
 def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_invariants():
     ppu_ci = workflow("ppu-build-and-test.yaml")
-    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-latest"
-    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-latest"
+    assert ppu_ci["jobs"]["runtime-image"]["runs-on"] == "ubuntu-slim"
+    assert ppu_ci["jobs"]["gate"]["runs-on"] == "ubuntu-slim"
     ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
     assert "8-ppu-m890p" not in ppu_ci_text
 
