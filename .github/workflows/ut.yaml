@@ -129,12 +129,14 @@ jobs:
               raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
           proc = subprocess.Popen([sys.executable, *sys.argv[1:]])
+          proc_done = False
 
           def _forward(signum, _frame):
-              try:
-                  os.kill(proc.pid, signum)
-              except ProcessLookupError:
-                  pass
+              if not proc_done:
+                  try:
+                      os.kill(proc.pid, signum)
+                  except ProcessLookupError:
+                      pass
 
           for sig in (signal.SIGTERM, signal.SIGINT):
               signal.signal(sig, _forward)
@@ -148,16 +150,20 @@ jobs:
               except ChildProcessError:
                   break
               if pid == proc.pid:
+                  proc_done = True
                   rc = os.waitstatus_to_exitcode(status)
-                  break
 
-          while True:
+          if rc < 0:
+              sig = -rc
               try:
-                  pid, _ = os.waitpid(-1, os.WNOHANG)
-              except ChildProcessError:
-                  break
-              if pid == 0:
-                  break
+                  signal.signal(sig, signal.SIG_DFL)
+              except (OSError, ValueError):
+                  pass
+              try:
+                  os.kill(os.getpid(), sig)
+              except OSError:
+                  pass
+              sys.exit(128 + sig)
 
           sys.exit(rc)
           PY
@@ -176,12 +182,14 @@ jobs:
               raise OSError(ctypes.get_errno(), "prctl(PR_SET_CHILD_SUBREAPER) failed")
 
           proc = subprocess.Popen([sys.executable, *sys.argv[1:]])
+          proc_done = False
 
           def _forward(signum, _frame):
-              try:
-                  os.kill(proc.pid, signum)
-              except ProcessLookupError:
-                  pass
+              if not proc_done:
+                  try:
+                      os.kill(proc.pid, signum)
+                  except ProcessLookupError:
+                      pass
 
           for sig in (signal.SIGTERM, signal.SIGINT):
               signal.signal(sig, _forward)
@@ -195,16 +203,20 @@ jobs:
               except ChildProcessError:
                   break
               if pid == proc.pid:
+                  proc_done = True
                   rc = os.waitstatus_to_exitcode(status)
-                  break
 
-          while True:
+          if rc < 0:
+              sig = -rc
               try:
-                  pid, _ = os.waitpid(-1, os.WNOHANG)
-              except ChildProcessError:
-                  break
-              if pid == 0:
-                  break
+                  signal.signal(sig, signal.SIG_DFL)
+              except (OSError, ValueError):
+                  pass
+              try:
+                  os.kill(os.getpid(), sig)
+              except OSError:
+                  pass
+              sys.exit(128 + sig)
 
           sys.exit(rc)
           PY

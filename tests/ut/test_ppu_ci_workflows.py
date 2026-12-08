@@ -6,11 +6,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 import types
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -1226,7 +1229,7 @@ def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
     )
 
 
-def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
+def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     config = workflow("ut.yaml")
     assert config["name"] == "CPU unit tests"
     assert config[True] == {
@@ -1362,7 +1365,10 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     wrapper_body = wrapper.removesuffix("PY\n")
     assert "libc.prctl(36, 1, 0, 0, 0)" in wrapper_body
     assert "os.waitpid(-1, 0)" in wrapper_body
+    assert "WNOHANG" not in wrapper_body
     assert "proc.poll()" not in wrapper_body
+    assert "signal.SIG_DFL" in wrapper_body
+    assert "128 + sig" in wrapper_body
     for exit_code in (0, 7):
         result = subprocess.run(
             [sys.executable, "-", "-c", f"import sys; sys.exit({exit_code})"],
@@ -1371,6 +1377,93 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
             timeout=10,
         )
         assert result.returncode == exit_code
+
+    sleeper = (
+        "import pathlib, signal, sys, time; "
+        "signal.signal(signal.SIGINT, signal.SIG_DFL); "
+        "pathlib.Path(sys.argv[1]).touch(); time.sleep(30)"
+    )
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        ready = tmp_path / f"ready-{sig.name}"
+        with subprocess.Popen(
+            [sys.executable, "-", "-c", sleeper, ready],
+            stdin=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        ) as launcher:
+            try:
+                launcher.stdin.write(wrapper_body)
+                launcher.stdin.close()
+                deadline = time.monotonic() + 5
+                while not ready.exists():
+                    assert launcher.poll() is None, "launcher exited before readiness"
+                    assert time.monotonic() < deadline, "child did not become ready"
+                    time.sleep(0.01)
+                launcher.send_signal(sig)
+                assert launcher.wait(timeout=5) == -sig
+                # A launcher killed without forwarding would leave its child alive.
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(launcher.pid, 0)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(launcher.pid, signal.SIGKILL)
+                raise
+
+    wrapper_path = tmp_path / "wrapper.py"
+    wrapper_path.write_text(wrapper_body)
+    bash_result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+            "$1" - -c "$2" bash-ready < wrapper.py &
+            launcher=$!
+            while [[ ! -f bash-ready ]]; do
+                kill -0 "$launcher" || exit 1
+                sleep 0.01
+            done
+            kill -TERM "$launcher"
+            wait "$launcher"
+            """,
+            "bash",
+            sys.executable,
+            sleeper,
+        ],
+        cwd=tmp_path,
+        timeout=10,
+    )
+    assert bash_result.returncode == 143
+
+    # Give the wrapper a second child that outlives its immediate command.
+    driver = tmp_path / "reap_driver.py"
+    driver.write_text(
+        textwrap.dedent("""\
+            import pathlib
+            import subprocess
+            import sys
+
+            python, pid_file, done_file, wrapper_path = sys.argv[1:]
+            worker = subprocess.Popen([
+                python, "-c", "import pathlib, sys, time; time.sleep(0.35); "
+                "pathlib.Path(sys.argv[1]).write_text('done')", done_file,
+            ])
+            pathlib.Path(pid_file).write_text(str(worker.pid))
+            sys.argv = ["-", "-c", "import sys; sys.exit(0)"]
+            exec(compile(pathlib.Path(wrapper_path).read_text(), wrapper_path, "exec"),
+                 {"__name__": "__main__"})
+            """)
+    )
+    pid_file = tmp_path / "worker.pid"
+    done_file = tmp_path / "worker.done"
+    subprocess.run(
+        [sys.executable, driver, sys.executable, pid_file, done_file, wrapper_path],
+        timeout=5,
+        check=True,
+    )
+    assert done_file.read_text() == "done"
+    worker_pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker_pid, 0)
 
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
