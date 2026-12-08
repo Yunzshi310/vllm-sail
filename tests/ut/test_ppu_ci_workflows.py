@@ -1265,7 +1265,10 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     assert set(config["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = config["jobs"]["cpu-unit-tests"]
     assert cpu["name"] == "CPU UT (Python ${{ matrix.python-version }})"
-    assert cpu["runs-on"] == "ubuntu-latest"
+    assert cpu["runs-on"] == "sail-cluster"
+    assert cpu["container"] == {"image": "ghcr.io/actions/actions-runner:latest"}
+    assert cpu["defaults"] == {"run": {"shell": "bash"}}
+    assert cpu["env"]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
     assert cpu["timeout-minutes"] == 45
     assert cpu["strategy"]["fail-fast"] is False
     assert cpu["strategy"]["matrix"]["python-version"] == [
@@ -1286,9 +1289,38 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     ]
     setup = next(s for s in cpu["steps"] if s.get("uses") == "actions/setup-python@v5")
     assert setup["with"] == {"python-version": "${{ matrix.python-version }}"}
-    assert [s["run"] for s in cpu["steps"] if "pip install" in s.get("run", "")] == [
-        "python -m pip install --no-cache-dir -r requirements/dev.txt"
+    prepare = cpu["steps"][cpu["steps"].index(setup) + 1]
+    assert prepare["name"] == "Ensure C++ and CMake host toolchain"
+    before, guarded = prepare["run"].split("if ! command -v c++ >/dev/null 2>&1; then")
+    missing_cpp, after = guarded.split("\nfi\n", 1)
+    assert "/usr/bin/apt-get install -y --no-install-recommends g++" in missing_cpp
+    assert "apt-get" not in before + after
+
+    assert 'tool_dir="$(mktemp -d ' in after
+    assert 'python -m venv "$tool_dir/venv"' in after
+    assert 'ln -s "$tool_dir/venv/bin/cmake" "$tool_dir/bin/cmake"' in after
+    path_exports = [
+        line.strip() for line in prepare["run"].splitlines() if "GITHUB_PATH" in line
     ]
+    assert path_exports == [r'''printf '%s\n' "$tool_dir/bin" >> "$GITHUB_PATH"''']
+    tool_installs = {
+        line.strip().removesuffix(" || \\")
+        for line in prepare["run"].splitlines()
+        if "pip install" in line
+    }
+    assert tool_installs == {
+        '"$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26"'
+    }
+    assert [
+        s["run"]
+        for s in cpu["steps"]
+        if s != prepare and "pip install" in s.get("run", "")
+    ] == ["python -m pip install --no-cache-dir -r requirements/dev.txt"]
+    require = next(
+        s for s in cpu["steps"] if s.get("name") == "Require CPU test toolchain"
+    )
+    for package in ("torch", "vllm"):
+        assert f'assert importlib.util.find_spec("{package}") is None' in require["run"]
     pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
     assert len(pytest_steps) == 2
     cov_step = next(
@@ -1328,7 +1360,7 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     assert gate["needs"] == ["cpu-unit-tests"]
     assert gate["if"] == "always()"
     assert gate["runs-on"] == "ubuntu-slim"
-    assert gate["timeout-minutes"] <= 10
+    assert gate["timeout-minutes"] == 5
     step = gate["steps"][0]
     assert step["env"]["CPU_RESULT"] == "${{ needs.cpu-unit-tests.result }}"
     for result in ("success", "failure", "cancelled", "skipped", ""):
