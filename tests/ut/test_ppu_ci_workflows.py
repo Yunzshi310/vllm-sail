@@ -1465,11 +1465,19 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     assert tool_installs == {
         '"$tool_dir/venv/bin/python" -m pip install --quiet --no-cache-dir "cmake>=3.26"'
     }
-    assert [
+    assert "pytest-xdist" in (ROOT / "requirements/dev.txt").read_text().splitlines()
+    install_runs = [
         s["run"]
         for s in cpu["steps"]
-        if s != prepare and "pip install" in s.get("run", "")
-    ] == ["python -m pip install --no-cache-dir -r requirements/dev.txt"]
+        if s is not prepare and "pip install" in s.get("run", "")
+    ]
+    assert len(install_runs) == 1
+    install_run = install_runs[0]
+    assert " ".join(install_run.replace("\\\n", " ").split()) == (
+        "set -euo pipefail env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY "
+        "python -m pip install --no-cache-dir -r requirements/dev.txt || "
+        "python -m pip install --no-cache-dir -r requirements/dev.txt"
+    )
     require = next(
         s for s in cpu["steps"] if s.get("name") == "Require CPU test toolchain"
     )
@@ -1492,7 +1500,8 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     )
     command = (
         'python - -m pytest tests/ut -q -rs -m "not upstream_source and '
-        'not requires_runtime and not ppu and not cap80 and not cap89"'
+        'not requires_runtime and not ppu and not cap80 and not cap89" '
+        "-n 6 --dist worksteal"
     )
     plain_header, wrapper = plain_step["run"].split("\n", 1)
     cov_header, cov_wrapper = cov_step["run"].split("\n", 1)
