@@ -1,20 +1,8 @@
 name: CPU unit tests
 
 on:
-  workflow_call:
-    inputs:
-      pr_head_sha:
-        description: Exact PR head SHA under test
-        type: string
-        default: ""
-      pr_number:
-        description: PR number for coverage attribution
-        type: string
-        default: ""
-      pr_head_ref:
-        description: PR head branch for coverage attribution
-        type: string
-        default: ""
+  pull_request:
+    branches: [main, master]
   push:
     branches: [main, master]
   workflow_dispatch:
@@ -23,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ut-${{ inputs.pr_head_sha && github.run_id || github.ref }}
-  cancel-in-progress: true
+  group: ut-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cpu-unit-tests:
@@ -38,7 +26,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.pr_head_sha || github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -72,8 +59,19 @@ jobs:
         uses: codecov/codecov-action@v5
         with:
           files: coverage.xml
-          override_commit: ${{ inputs.pr_head_sha || github.sha }}
-          override_branch: ${{ inputs.pr_head_ref || github.ref_name }}
-          override_pr: ${{ inputs.pr_number }}
           flags: python-${{ matrix.python-version }}
           fail_ci_if_error: false
+
+  cpu-ut-gate:
+    name: CPU UT
+    needs: [cpu-unit-tests]
+    if: always()
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Require CPU unit tests to pass
+        env:
+          CPU_RESULT: ${{ needs.cpu-unit-tests.result }}
+        run: |
+          echo "cpu-unit-tests result: ${CPU_RESULT}"
+          test "${CPU_RESULT}" = "success"

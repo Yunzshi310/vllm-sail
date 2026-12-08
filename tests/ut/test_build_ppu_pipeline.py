@@ -845,7 +845,7 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
     import yaml
 
     unit_tests = yaml.safe_load((WORKFLOW.parent / "ut.yaml").read_text())
-    assert set(unit_tests["jobs"]) == {"cpu-unit-tests"}
+    assert set(unit_tests["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = unit_tests["jobs"]["cpu-unit-tests"]
     commands = [
         shlex.split(step["run"])

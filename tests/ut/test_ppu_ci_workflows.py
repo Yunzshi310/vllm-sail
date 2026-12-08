@@ -183,22 +183,11 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
         "cancel-in-progress": False,
         "queue": "max",
     }
-    assert set(config["jobs"]) == {"validate", "cpu", "ppu", "report"}
+    assert set(config["jobs"]) == {"validate", "ppu", "report"}
 
 
 def test_executor_separates_read_only_pr_execution_and_always_reporting():
     jobs = workflow("ppu-pr-ci.yaml")["jobs"]
-    cpu = jobs["cpu"]
-    assert cpu["needs"] == "validate"
-    assert cpu["uses"] == "./.github/workflows/ut.yaml"
-    assert cpu["permissions"] == {"contents": "read"}
-    assert cpu["with"] == {
-        "pr_head_sha": "${{ inputs.head_sha }}",
-        "pr_number": "${{ inputs.pr_number }}",
-        "pr_head_ref": "${{ needs.validate.outputs.pr_head_ref }}",
-    }
-    assert cpu["if"] == "needs.validate.outputs.upstream_reuse_only != 'true'"
-    assert "secrets" not in cpu
     ppu = jobs["ppu"]
     assert ppu["needs"] == "validate"
     assert ppu["uses"] == "./.github/workflows/ppu-build-and-test.yaml"
@@ -227,7 +216,6 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert validate["outputs"] == {
         key: "${{ steps." + step["id"] + ".outputs." + key + " }}"
         for key in (
-            "pr_head_ref",
             "skip_ppu",
             "existing_build_run_id",
             "wheel_source_sha",
@@ -238,7 +226,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     }
     report = jobs["report"]
     assert report["if"] == "always()"
-    assert report["needs"] == ["validate", "cpu", "ppu"]
+    assert report["needs"] == ["validate", "ppu"]
     assert all("always()" in step["if"] for step in report["steps"])
     step = next(step for step in report["steps"] if "run" in step)
     assert step["env"]["NEEDS"] == "${{ toJSON(needs) }}"
@@ -876,7 +864,7 @@ def test_workflow_filenames_distinguish_reusable_calls_from_entrypoints():
         if path.name == "ppu-build-and-test.yaml":
             assert set(triggers) == {"workflow_call", "pull_request"}
         elif path.name == "ut.yaml":
-            assert set(triggers) == {"workflow_call", "push", "workflow_dispatch"}
+            assert set(triggers) == {"pull_request", "push", "workflow_dispatch"}
         elif path.name.startswith("_"):
             assert set(triggers) == {"workflow_call"}, path.name
         else:
@@ -1220,25 +1208,28 @@ def test_retry_reuses_build_artifacts_but_keeps_pin_diagnostics_per_attempt():
     )
 
 
-def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
+def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator():
     config = workflow("ut.yaml")
     assert config["name"] == "CPU unit tests"
-    assert set(config[True]) == {"workflow_call", "push", "workflow_dispatch"}
-    assert config[True]["push"]["branches"] == ["main", "master"]
-    assert set(config[True]["workflow_call"]["inputs"]) == {
-        "pr_head_sha",
-        "pr_number",
-        "pr_head_ref",
+    assert config[True] == {
+        "pull_request": {"branches": ["main", "master"]},
+        "push": {"branches": ["main", "master"]},
+        "workflow_dispatch": None,
     }
     assert config["permissions"] == {"contents": "read"}
     assert config["concurrency"] == {
-        "group": "ut-${{ inputs.pr_head_sha && github.run_id || github.ref }}",
-        "cancel-in-progress": True,
+        "group": (
+            "ut-${{ github.event.pull_request.number && "
+            "format('pr-{0}', github.event.pull_request.number) || github.ref }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
     }
-    assert set(config["jobs"]) == {"cpu-unit-tests"}
+    assert set(config["jobs"]) == {"cpu-unit-tests", "cpu-ut-gate"}
     cpu = config["jobs"]["cpu-unit-tests"]
+    assert cpu["name"] == "CPU UT (Python ${{ matrix.python-version }})"
     assert cpu["runs-on"] == "ubuntu-latest"
     assert cpu["timeout-minutes"] == 45
+    assert cpu["strategy"]["fail-fast"] is False
     assert cpu["strategy"]["matrix"]["python-version"] == [
         "3.10",
         "3.11",
@@ -1246,17 +1237,14 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
         "3.13",
     ]
     assert "secrets" not in cpu
-    expected_ref = "${{ inputs.pr_head_sha || github.sha }}"
-    assert checkouts(cpu)[0]["with"] == {
-        "ref": expected_ref,
-        "persist-credentials": False,
-    }
-    for step in cpu["steps"]:
-        assert "cache" not in step.get("with", {})
-        if "pip install" in step.get("run", ""):
-            assert step["run"] == (
-                "python -m pip install --no-cache-dir -r requirements/dev.txt"
-            )
+    assert checkouts(cpu) == [
+        {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
+    ]
+    setup = next(s for s in cpu["steps"] if s.get("uses") == "actions/setup-python@v5")
+    assert setup["with"] == {"python-version": "${{ matrix.python-version }}"}
+    assert [s["run"] for s in cpu["steps"] if "pip install" in s.get("run", "")] == [
+        "python -m pip install --no-cache-dir -r requirements/dev.txt"
+    ]
     pytest_steps = [step for step in cpu["steps"] if "pytest" in step.get("run", "")]
     assert len(pytest_steps) == 2
     cov_step = next(
@@ -1269,18 +1257,39 @@ def test_bare_cpu_matrix_is_on_demand_and_uses_the_exact_pr_head():
         for step in pytest_steps
         if step.get("if") == "matrix.python-version != '3.11'"
     )
-    assert "--cov=vllm_sail" in cov_step["run"]
-    assert "--cov-branch" in cov_step["run"]
-    assert "--cov" not in plain_step["run"]
+    command = (
+        'python -m pytest tests/ut -q -rs -m "not upstream_source and '
+        'not requires_runtime and not ppu and not cap80 and not cap89"'
+    )
+    assert plain_step["run"] == command
+    assert cov_step["run"] == (
+        command
+        + " --cov=vllm_sail --cov-branch --cov-report=term-missing --cov-report=xml"
+    )
     coverage = next(
         step for step in cpu["steps"] if step.get("uses") == "codecov/codecov-action@v5"
     )
     assert coverage.get("if") == "matrix.python-version == '3.11'"
-    assert coverage["with"]["override_commit"] == expected_ref
-    assert coverage["with"]["override_pr"] == "${{ inputs.pr_number }}"
-    assert coverage["with"]["override_branch"] == (
-        "${{ inputs.pr_head_ref || github.ref_name }}"
-    )
+    assert coverage["with"] == {
+        "files": "coverage.xml",
+        "flags": "python-${{ matrix.python-version }}",
+        "fail_ci_if_error": False,
+    }
+
+    gate = config["jobs"]["cpu-ut-gate"]
+    assert gate["name"] == "CPU UT"
+    assert gate["needs"] == ["cpu-unit-tests"]
+    assert gate["if"] == "always()"
+    assert gate["runs-on"] == "ubuntu-slim"
+    assert gate["timeout-minutes"] <= 10
+    step = gate["steps"][0]
+    assert step["env"]["CPU_RESULT"] == "${{ needs.cpu-unit-tests.result }}"
+    for result in ("success", "failure", "cancelled", "skipped", ""):
+        process = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", step["run"]],
+            env={**os.environ, "CPU_RESULT": result},
+        )
+        assert (process.returncode == 0) == (result == "success"), result
 
 
 def test_ops_partial_retry_downloads_diagnostics_from_successful_previous_attempt():

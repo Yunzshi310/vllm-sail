@@ -21,7 +21,7 @@ WORKFLOW = "ppu-pr-ci.yaml"
 TREE_MODES = "100644:blob 100755:blob 120000:blob 040000:tree 160000:commit".split()
 CI_REUSE_FILES = set(
     f".github/workflows/{WORKFLOW} .github/workflows/ppu-build-and-test.yaml "
-    ".github/workflows/ut.yaml .github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
+    ".github/workflows/_ppu-build.yaml .github/workflows/_ppu-pin-ut.yaml "
     ".github/workflows/_ppu-model-tests.yaml .github/workflows/_ppu-recipe-fast-sanity.yaml "
     ".github/workflows/_ppu-upstream-reuse.yaml scripts/ci/ppu_ci_command.py scripts/ci/ppu_wheel_donors.py "
     "scripts/ci/ppu_ci_images.json scripts/ci/ppu_ci_images.py scripts/ci/ppu_native_fingerprint_compat.json "
@@ -38,7 +38,7 @@ SKIP_PPU_PREFIXES = tuple(
     "docs/ .github/ISSUE_TEMPLATE/ LICENSES/ .agents/ tests/ut/fixtures/".split()
 )
 SKIP_PPU_FILES = {
-    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
+    *".github/CODEOWNERS .github/SECURITY.md .github/pull_request_template.md .github/release.yml .github/workflows/notify-ci-authorized.yml .github/workflows/recipe-validate.yaml .github/workflows/ut.yaml .gitignore .pre-commit-config.yaml AGENTS.md CODEOWNERS CONTRIBUTING.md LICENSE README.md SECURITY.md THIRD_PARTY_NOTICES.md benchmarks/README.md benchmarks/kernels/fusedmoe_tuning_tools/README.md codecov.yml".split(),
     *"scripts/ci/ppu_notify_nightly.py scripts/ci/ppu_notify_summary.py tests/e2e/models/_golden/.gitignore tests/e2e/models/_golden/.gitkeep tests/e2e/models/_golden/README.md tests/e2e/models/_reports/.gitignore tests/e2e/perf/baselines/.gitignore tests/e2e/perf/baselines/.gitkeep tests/e2e/perf/baselines/README.md tests/ppu/AUTHORING.md tests/ppu/README.md tools/render_env_docs.py vllm_sail/patch/README.md".split(),
     *(
         f"tests/ut/test_{n}.py"
@@ -630,7 +630,7 @@ class Controller:
         existing = build if mode == "full" else ""
         with open(self.env["GITHUB_OUTPUT"], "a") as out:
             out.write(
-                f"pr_head_ref={pr['head']['ref']}\nskip_ppu={str(skip).lower()}\n"
+                f"skip_ppu={str(skip).lower()}\n"
                 f"existing_build_run_id={existing}\nwheel_source_sha={source}\n"
                 f"run_all_tests={str(run_all).lower()}\nchanged_files={cjson}\n"
                 f"upstream_reuse_only={str(upstream_reuse_only).lower()}\n"
@@ -640,11 +640,7 @@ class Controller:
         inputs, needs = self.inputs(), json.loads(self.env["NEEDS"])
         outputs = needs.get("validate", {}).get("outputs", {})
         reuse_only = outputs.get("upstream_reuse_only") == "true"
-        expected = {
-            "validate": "success",
-            "cpu": "skipped" if reuse_only else "success",
-            "ppu": "success",
-        }
+        expected = {"validate": "success", "ppu": "success"}
         results = {stage: needs.get(stage, {}).get("result") for stage in expected}
         state, description = "success", "Passed"
         if "cancelled" in results.values():
