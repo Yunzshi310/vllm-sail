@@ -94,11 +94,12 @@ min_tests = 1
 [[entry]]
 id = "request_input_bounds"
 path = "tests/test_request_input_bounds.py"
-mode = "direct"
+mode = "adapted"
 chips = ["cpu", "810e", "890p"]
 category = "params"
-reason = "Request input bound checks on CPU tensors; no kernel numerics."
+reason = "Request input bound checks on CPU tensors. vLLM v0.35.0's V3.2 prompt assertion omits the generation prompt added by vLLM #64493."
 min_tests = 1
+xfail = ["tests.test_request_input_bounds::test_encode_messages_preserves_small_chat_prompt[deepseek_v32]"]
 
 [[entry]]
 id = "version"

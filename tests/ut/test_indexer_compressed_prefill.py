@@ -341,6 +341,7 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
     )
     config = NS(
         speculative_config=None,
+        compilation_config=NS(),
         attention_config=NS(sparse_mla_shard_q_min_tokens=4),
         model_config=NS(hf_text_config=NS(index_topk=4)),
     )
@@ -352,7 +353,12 @@ def test_kpool_real_chunk_metadata_keeps_full_cache_and_compact_tail_coordinates
         split_decodes_and_prefills=lambda *a, **kw: (0, 2, 0, 12),
     )
     shard_path = upstream_source_root / "vllm/v1/attention/ops/shardq.py"
-    for name in ("zigzag_split", "ShardQSplit", "build_shardq_split"):
+    for name in (
+        "zigzag_split",
+        "ShardQSplit",
+        "can_use_sequence_parallel_shardq",
+        "build_shardq_split",
+    ):
         function(shard_path, name, split_namespace)
     split = split_namespace["build_shardq_split"](common, config) if shard else None
     indices = (

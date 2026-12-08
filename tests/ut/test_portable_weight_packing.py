@@ -338,13 +338,15 @@ def test_real_wna16_ppu_conversion_preserves_expert_weights_scales_and_padding(
     )
     base = type("ExpertBaseBoundary", (), {"moe_problem_size": base_size})
     batched = backend == "BATCHED_PPU_DEEPGEMM"
+    expert_root = "vllm_sail/model_executor/layers/fused_moe/experts/"
+    expert_namespace = {"mk": NS(FusedMoEExpertsModular=base)}
+    if batched:
+        function(
+            expert_root + "deep_gemm_moe.py", "PPUDeepGemmExperts", expert_namespace
+        )
     class_name = "PPUBatchedDeepGemmExperts" if batched else "PPUDeepGemmExperts"
     filename = "batched_deep_gemm_moe.py" if batched else "deep_gemm_moe.py"
-    cls = function(
-        "vllm_sail/model_executor/layers/fused_moe/experts/" + filename,
-        class_name,
-        {"mk": NS(FusedMoEExpertsModular=base)},
-    )
+    cls = function(expert_root + filename, class_name, expert_namespace)
     owner = object.__new__(cls)
     owner.quant_config = NS(use_mxfp4_w4a16=False, use_int4_w4a16=True)
     activations = torch.empty((experts, 5, hidden) if batched else (5, hidden))
