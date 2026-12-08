@@ -1410,11 +1410,27 @@ def test_cpu_ut_base_image_dockerfile_and_builder_workflow_contracts():
         assert ".github/actions/build-cpu-ut-image/**" in config[True][event]["paths"]
     assert config["permissions"] == {"contents": "read"}
     jobs = config["jobs"]
-    assert set(jobs) == {"build-dry-run", "build-and-push"}
-    for job in jobs.values():
+    assert set(jobs) == {"policy", "build-dry-run", "build-and-push"}
+    policy = jobs["policy"]
+    assert policy["runs-on"] == "ubuntu-latest"
+    assert 0 < policy["timeout-minutes"] <= 5
+    assert policy["permissions"] == {}
+    assert not checkouts(policy)
+    assert policy["outputs"] == {
+        "should_push": "${{ steps.policy.outputs.should_push }}"
+    }
+    (policy_step,) = policy["steps"]
+    assert policy_step["id"] == "policy"
+    assert policy_step["shell"] == "bash"
+    assert policy_step["env"] == {"DISPATCH_PUSH": "${{ inputs.push }}"}
+
+    dry_run, publish = jobs["build-dry-run"], jobs["build-and-push"]
+    for job in (dry_run, publish):
+        assert job["needs"] == "policy"
         assert job["runs-on"] == "ubuntu-latest"
         assert job["timeout-minutes"] == 30
-    dry_run, publish = jobs["build-dry-run"], jobs["build-and-push"]
+    assert dry_run["if"] == "needs.policy.outputs.should_push != 'true'"
+    assert publish["if"] == "needs.policy.outputs.should_push == 'true'"
     assert dry_run["permissions"] == {"contents": "read"}
     assert publish["permissions"] == {"contents": "read", "packages": "write"}
     checkout = {"uses": "actions/checkout@v4", "with": {"persist-credentials": False}}
@@ -1439,27 +1455,67 @@ def test_cpu_ut_base_image_dockerfile_and_builder_workflow_contracts():
 @pytest.mark.parametrize(
     "event,repo,ref,dispatch_push,expected",
     [
-        ("push", "vllm-project/vllm-sail", "main", None, True),
-        ("schedule", "vllm-project/vllm-sail", "main", None, True),
-        ("workflow_dispatch", "vllm-project/vllm-sail", "main", True, True),
-        ("workflow_dispatch", "vllm-project/vllm-sail", "main", False, False),
-        ("pull_request", "vllm-project/vllm-sail", "main", None, False),
-        ("push", "fork/vllm-sail", "main", None, False),
-        ("workflow_dispatch", "vllm-project/vllm-sail", "topic", True, False),
+        ("push", "vllm-project/vllm-sail", "refs/heads/main", "", "true"),
+        ("schedule", "vllm-project/vllm-sail", "refs/heads/main", "", "true"),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "true",
+            "true",
+        ),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/main",
+            "false",
+            "false",
+        ),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/Main",
+            "true",
+            "false",
+        ),
+        ("push", "VLLM-Project/vllm-sail", "refs/heads/main", "", "false"),
+        ("pull_request", "vllm-project/vllm-sail", "refs/heads/main", "", "false"),
+        ("push", "fork/vllm-sail", "refs/heads/main", "", "false"),
+        (
+            "workflow_dispatch",
+            "vllm-project/vllm-sail",
+            "refs/heads/topic",
+            "true",
+            "false",
+        ),
     ],
 )
-def test_cpu_ut_base_image_publish_policy(event, repo, ref, dispatch_push, expected):
+def test_cpu_ut_base_image_publish_policy(
+    tmp_path, event, repo, ref, dispatch_push, expected
+):
     jobs = workflow("build-cpu-ut-image.yaml")["jobs"]
-    context = {
-        "github.event_name": event,
-        "github.repository": repo,
-        "github.ref": f"refs/heads/{ref}",
-        "inputs.push": dispatch_push,
-    }
-    dry_run = bool(expression(jobs["build-dry-run"]["if"], context))
-    publish = bool(expression(jobs["build-and-push"]["if"], context))
+    (step,) = jobs["policy"]["steps"]
+    output = tmp_path / "github-output"
+    subprocess.run(
+        [step["shell"], "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            "GITHUB_EVENT_NAME": event,
+            "GITHUB_REPOSITORY": repo,
+            "GITHUB_REF": ref,
+            "DISPATCH_PUSH": dispatch_push,
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
+    )
+    key, should_push = output.read_text().rstrip("\n").split("=", 1)
+    assert key == "should_push"
+    assert should_push == expected
+    ctx = {"needs.policy.outputs.should_push": should_push}
+    dry_run = expression(jobs["build-dry-run"]["if"], ctx)
+    publish = expression(jobs["build-and-push"]["if"], ctx)
     assert dry_run ^ publish
-    assert publish is expected
+    assert publish is (expected == "true")
 
 
 def test_cpu_ut_base_image_composite_builds_and_summarizes_meta_tags(tmp_path):

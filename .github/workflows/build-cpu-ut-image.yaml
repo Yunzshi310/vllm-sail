@@ -32,10 +32,44 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      should_push: ${{ steps.policy.outputs.should_push }}
+    steps:
+      - name: Evaluate exact-case publish policy
+        id: policy
+        shell: bash
+        env:
+          DISPATCH_PUSH: ${{ inputs.push }}
+        run: |
+          set -euo pipefail
+          should_push=false
+          case "$GITHUB_REPOSITORY" in
+            vllm-project/vllm-sail)
+              case "$GITHUB_REF" in
+                refs/heads/main)
+                  case "$GITHUB_EVENT_NAME" in
+                    push | schedule)
+                      should_push=true
+                      ;;
+                    workflow_dispatch)
+                      if [[ "$DISPATCH_PUSH" == true ]]; then
+                        should_push=true
+                      fi
+                      ;;
+                  esac
+                  ;;
+              esac
+              ;;
+          esac
+          echo "should_push=$should_push" >> "$GITHUB_OUTPUT"
+
   build-dry-run:
-    if: >-
-      ${{ !(github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main' &&
-      github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push == true)) }}
+    needs: policy
+    if: needs.policy.outputs.should_push != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -50,9 +84,8 @@ jobs:
           push: 'false'
 
   build-and-push:
-    if: >-
-      ${{ github.repository == 'vllm-project/vllm-sail' && github.ref == 'refs/heads/main' &&
-      github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.push == true) }}
+    needs: policy
+    if: needs.policy.outputs.should_push == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
