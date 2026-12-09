@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -728,6 +729,8 @@ def test_pr_pipeline_structure():
     assert (
         outputs["recipe_matrix"] == "${{ steps.recipe_matrix.outputs.recipe_matrix }}"
     )
+    assert outputs["recipe_lanes"] == "${{ steps.recipe_matrix.outputs.recipe_lanes }}"
+    assert outputs["ready_epoch"] == "${{ steps.ready.outputs.ready_epoch }}"
     build = jobs["build"]
     assert build["uses"] == "./.github/workflows/_ppu-build.yaml"
     assert build["with"] == {
@@ -911,10 +914,31 @@ def test_debug_structure():
     config = workflow("ppu-debug.yaml")
     assert set(config[True]) == {"workflow_dispatch"}
     inputs = config[True]["workflow_dispatch"]["inputs"]
+    assert inputs["build_run_id"]["required"] is True
     assert inputs["wheel_source_sha"]["required"] is True
-    for job in config["jobs"].values():
-        assert job["with"]["pr_mode"] is False
-        assert job["with"]["wheel_source_sha"] == "${{ inputs.wheel_source_sha }}"
+    expected_jobs = {
+        "pin-unit-tests": (
+            "inputs.target == 'both' || inputs.target == 'pin-ut'",
+            "_ppu-pin-ut.yaml",
+            {},
+        ),
+        "model-tests": (
+            "inputs.target == 'both' || inputs.target == 'model-tests'",
+            "_ppu-model-tests.yaml",
+            {"models": "${{ inputs.models }}"},
+        ),
+    }
+    assert set(config["jobs"]) == set(expected_jobs)
+    for job_id, (condition, target, extra_inputs) in expected_jobs.items():
+        job = config["jobs"][job_id]
+        assert job["if"] == condition
+        assert job["uses"] == f"./.github/workflows/{target}"
+        assert job["with"] == {
+            "pr_mode": False,
+            "build_run_id": "${{ inputs.build_run_id }}",
+            "wheel_source_sha": "${{ inputs.wheel_source_sha }}",
+            **extra_inputs,
+        }
 
 
 def test_build_leaf_preserves_retry_identity_and_image_output():
@@ -927,10 +951,15 @@ def test_build_leaf_preserves_retry_identity_and_image_output():
     assert call["inputs"]["diagnostics_mode"]["default"] == "public"
     assert not call["inputs"]["diagnostics_mode"].get("required", False)
     assert call["outputs"]["image"]["value"] == "${{ jobs.build.outputs.image }}"
+    assert (
+        call["outputs"]["ready_epoch"]["value"]
+        == "${{ jobs.build.outputs.ready_epoch }}"
+    )
     build = config["jobs"]["build"]
     # The controller identifies successful wheel builds by the leaf job name on retry.
     assert build["name"] == "PPU wheel build"
     assert build["outputs"]["image"] == "${{ steps.image.outputs.image }}"
+    assert build["outputs"]["ready_epoch"] == "${{ steps.ready.outputs.ready_epoch }}"
     for key in ("repo", "commit", "branch", "tag"):
         assert build["outputs"][key] == f"${{{{ steps.source.outputs.{key} }}}}"
         assert call["outputs"][key]["value"] == f"${{{{ jobs.build.outputs.{key} }}}}"
@@ -1607,8 +1636,30 @@ def test_bare_cpu_matrix_runs_on_pr_and_gates_with_aggregator(tmp_path):
     )
     plain_header, wrapper = plain_step["run"].split("\n", 1)
     cov_header, cov_wrapper = cov_step["run"].split("\n", 1)
+    expected_marker = (
+        "not upstream_source and not requires_runtime and not ppu "
+        "and not cap80 and not cap89"
+    )
+    narrowing_flags = {"-m", "-k", "--deselect", "--ignore", "--ignore-glob"}
     for header in (plain_header, cov_header):
-        assert header.startswith("python - -m pytest ") and header.endswith(" <<'PY'")
+        assert header.endswith(" <<'PY'")
+        tokens = shlex.split(header.removesuffix(" <<'PY'"))
+        assert tokens[:8] == [
+            "python",
+            "-",
+            "-m",
+            "pytest",
+            "tests/ut",
+            "-q",
+            "-rs",
+            "-m",
+        ]
+        assert tokens[8] == expected_marker
+        assert not [
+            arg
+            for arg in tokens[9:]
+            if arg.split("=")[0] in narrowing_flags or arg.startswith(("-k", "-m"))
+        ]
     assert "--cov" not in plain_header
     assert {"--cov=vllm_sail", "--cov-branch", "--cov-report=xml"} <= set(
         cov_header.split()

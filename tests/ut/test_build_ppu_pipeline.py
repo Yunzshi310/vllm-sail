@@ -737,7 +737,11 @@ def test_cpu_and_pin_ut_use_complementary_full_directory_selections():
             "not upstream_source and not requires_runtime and not ppu "
             "and not cap80 and not cap89"
         )
-        assert not [arg for arg in command[8:] if arg.split("=")[0] in narrowing]
+        assert not [
+            arg
+            for arg in command[8:]
+            if arg.split("=")[0] in narrowing or arg.startswith(("-k", "-m"))
+        ]
     pin = (ROOT / "scripts/ci/ppu_pin_ut.sh").read_text()
     assert '-m "upstream_source or requires_runtime or ppu or cap80 or cap89"' in pin
     assert "--require-upstream-source" in pin
