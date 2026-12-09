@@ -273,10 +273,12 @@ def _assert_default_model_flags(recipe, resolved):
     # Default TP recipes concatenate base, variant and enabled feature args;
     # prefix caching is supplied by the policy, not by the recipe.
     doc = yaml.safe_load(recipe.read_text())
-    features = [doc["features"][name] for name in doc["ppu"]["default_features"]]
+    features = [
+        doc["features"][name] for name in doc["ppu"].get("default_features", [])
+    ]
     assert resolved["flags"] == [
         *doc["model"]["base_args"],
-        *doc["variants"]["default"]["extra_args"],
+        *doc["variants"]["default"].get("extra_args", []),
         *(arg for feature in features for arg in feature["args"]),
         "--enable-prefix-caching",
     ]
