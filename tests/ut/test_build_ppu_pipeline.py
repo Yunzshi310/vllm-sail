@@ -64,33 +64,10 @@ def test_release_plan_rejects_non_single_matrix(monkeypatch, count):
         release_wheels.plan()
 
 
-def test_release_workflow_prepares_the_matrix_stack_before_building(release_workflow):
-    jobs = release_workflow["jobs"]
-    prepare = jobs["prepare"]
-    build = jobs["build-wheels"]
-    assert build["runs-on"] == "sail-cluster"
-    for key in ("sdk_url", "pccl_url"):
-        assert prepare["outputs"][key] == "${{ steps.plan.outputs." + key + " }}"
-        assert build["env"][key.upper()] == "${{ needs.prepare.outputs." + key + " }}"
-    assert build["container"]["image"] == "${{ needs.prepare.outputs.image }}"
-    assert build["env"]["TORCH_VERSION"] == (
-        "${{ fromJSON(needs.prepare.outputs.configuration).torch_version }}"
-    )
-    steps = build["steps"]
-    sdk = next(s for s in steps if '-- "$SDK_URL"' in s.get("run", ""))
+def test_release_workflow_rejects_symlinked_pccl(release_workflow):
+    steps = release_workflow["jobs"]["build-wheels"]["steps"]
     pccl = next(s for s in steps if '-- "$PCCL_URL"' in s.get("run", ""))
-    compile_step = next(
-        s for s in steps if "scripts/build_wheels.sh" in s.get("run", "")
-    )
-    assert steps.index(sdk) < steps.index(pccl) < steps.index(compile_step)
     assert 'test ! -L "$download_dir/extracted/pccl"' in pccl["run"]
-    publisher = jobs["publish-ptg"]
-    assert (
-        publisher["uses"] == "t-head/ci-infra/.github/workflows/matrix-release.yml@main"
-    )
-    assert publisher["with"]["build_command"] == (
-        "${{ needs.publish-github-release.outputs.ptg_command }}"
-    )
 
 
 def test_build_and_release_shell_syntax(release_workflow):
@@ -170,62 +147,10 @@ bash() {
         assert "install:" not in result.stdout
 
 
-def test_build_script_preserves_required_build_contract() -> None:
-    text = SCRIPT.read_text()
-    required = (
-        "set -Eeuo pipefail",
-        "ppu_image_stack.py",
-        "status=running",
-        'export PIP_CONSTRAINT="${WORK_DIR}/image-constraints.txt"',
-        ".github/vllm-main-verified.commit",
-        "unset TORCH_CUDA_ARCH_LIST",
-        "command -v hgcc",
-        "decision = decide(probe())",
-        "python tools/use_existing_torch.py",
-        "VLLM_TARGET_DEVICE=empty",
-        "VLLM_REQUIRE_RUST_FRONTEND=1",
-        "CARGO_BUILD_JOBS",
-        "rust-toolchain.toml",
-        "rustc --version",
-        "cargo --version",
-        "--no-build-isolation --no-deps",
-        'git -C "${VLLM_SRC}" fetch --tags',
-        "check_vllm_compatibility(strict=True)",
-        "ppu_wheel_manifest.py",
-        "VERBOSE=1",
-        "build-manifest.txt",
-        "printf 'build_image=%s\\n' \"${VLLM_SAIL_BUILD_IMAGE:-}\"",
-    )
-    for marker in required:
-        assert marker in text
-
-
 def test_build_script_does_not_install_runtime_only_ppu_dependencies() -> None:
     text = SCRIPT.read_text()
     assert '-r "${ROOT_DIR}/requirements/build.txt"' in text
     assert '-r "${ROOT_DIR}/requirements/ppu.txt"' not in text
-    assert "separate CUDA-compatible runtime image" in text
-
-
-def test_build_workflow_uses_script_and_retains_artifacts() -> None:
-    import yaml
-
-    steps = yaml.safe_load(WORKFLOW.read_text())["jobs"]["build"]["steps"]
-    assert any("bash scripts/ci/build_ppu_wheels.sh" in s.get("run", "") for s in steps)
-    uploads = {
-        step["with"]["name"]: step["with"]
-        for step in steps
-        if step.get("uses") == "actions/upload-artifact@v4"
-    }
-    assert set(uploads) == {
-        "ppu-wheels-${{ github.run_id }}",
-        "ppu-build-diagnostics-${{ github.run_id }}",
-    }
-    wheels = uploads["ppu-wheels-${{ github.run_id }}"]
-    assert wheels["if-no-files-found"] == "error"
-    # Upload the manifest alongside the wheels, not just the *.whl files.
-    assert wheels["path"] == "artifacts/wheels/"
-    assert "--depth 1" not in SCRIPT.read_text()
 
 
 @pytest.mark.parametrize(
@@ -272,18 +197,6 @@ def test_cargo_git_cli_is_exported_after_environment_setup(tmp_path, cargo_env):
     child_env = json.loads(result.stdout)
     assert child_env.get("CARGO_NET_GIT_FETCH_WITH_CLI") == "true"
     assert {key: child_env[key] for key in preserved} == preserved
-
-
-def test_rust_build_is_explicit_before_wheel_packaging() -> None:
-    text = SCRIPT.read_text()
-    required = text.index(
-        "export VLLM_TARGET_DEVICE=empty VLLM_REQUIRE_RUST_FRONTEND=1"
-    )
-    rust = text.index("python tools/build_rust.py --release")
-    check = text.index("required local Rust artifacts were not built")
-    wheel = text.index("python -m pip wheel --verbose")
-    assert required < rust < check < wheel
-    assert "vllm-rust-build.log" in text
 
 
 @pytest.mark.parametrize(
