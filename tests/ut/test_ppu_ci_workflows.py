@@ -724,6 +724,7 @@ def test_pr_pipeline_structure():
     )
     assert outputs["recipe_lanes"] == "${{ steps.recipe_matrix.outputs.recipe_lanes }}"
     assert outputs["ready_epoch"] == "${{ steps.ready.outputs.ready_epoch }}"
+    assert jobs["build"]["uses"] == "./.github/workflows/_ppu-build.yaml"
     assert jobs["build"]["with"]["pr_head_sha"] == EXPECTED_SHA
     assert set(jobs["gate"]["needs"]) == jobs.keys() - {"gate"}
     assert "always()" in jobs["gate"]["if"]
@@ -737,8 +738,14 @@ def test_pr_pipeline_structure():
         "EXISTING_BUILD_RUN_ID": "${{ inputs.existing_build_run_id || '' }}",
         "WHEEL_SOURCE_SHA": "${{ inputs.wheel_source_sha || '' }}",
     }
-    for job_id in ("pin-unit-tests", "model-tests", "recipe-sanity", "upstream-reuse"):
+    for job_id, target in (
+        ("pin-unit-tests", "_ppu-pin-ut.yaml"),
+        ("model-tests", "_ppu-model-tests.yaml"),
+        ("recipe-sanity", "_ppu-recipe-fast-sanity.yaml"),
+        ("upstream-reuse", "_ppu-upstream-reuse.yaml"),
+    ):
         job = jobs[job_id]
+        assert job["uses"] == f"./.github/workflows/{target}"
         assert set(job["needs"]) == {"runtime-image", "build"}
         assert "!cancelled()" in job["if"]
         forwarded = job["with"]
@@ -895,8 +902,13 @@ def test_debug_structure():
     inputs = config[True]["workflow_dispatch"]["inputs"]
     assert inputs["build_run_id"]["required"] is True
     assert inputs["wheel_source_sha"]["required"] is True
-    for job_id in ("pin-unit-tests", "model-tests"):
-        forwarded = config["jobs"][job_id]["with"]
+    for job_id, target in (
+        ("pin-unit-tests", "_ppu-pin-ut.yaml"),
+        ("model-tests", "_ppu-model-tests.yaml"),
+    ):
+        job = config["jobs"][job_id]
+        assert job["uses"] == f"./.github/workflows/{target}"
+        forwarded = job["with"]
         assert forwarded["pr_mode"] is False
         assert forwarded["build_run_id"] == "${{ inputs.build_run_id }}"
         assert forwarded["wheel_source_sha"] == "${{ inputs.wheel_source_sha }}"
@@ -3396,6 +3408,30 @@ def test_recipe_retention_workflow_contracts(recipe_retention_workflows):
             not {"PPU_CI_HF_HOME", "GSM8K_DATASET_PATH", "PPU_CI_DG_CACHE_DIR"}
             & runtime["env"].keys()
         )
+        assert runtime["uses"] == EXPECTED_CLUSTER_RUN_USES
+
+
+def test_light_perf_artifact_upload_precedes_failed_verdict():
+    steps = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]["steps"]
+    publish = find_step(steps, id="publish-light-perf")
+    upload = next(
+        step
+        for step in steps
+        if step.get("uses") == "actions/upload-artifact@v4"
+        and "steps.publish-light-perf.outcome" in step.get("if", "")
+    )
+    gate = next(
+        step
+        for step in steps
+        if "steps.publish-light-perf.outputs.status" in step.get("if", "")
+    )
+    assert steps.index(publish) < steps.index(upload) < steps.index(gate)
+    assert gate["run"] == "exit 1"
+    context = {"steps.publish-light-perf.outcome": "success"}
+    for status in ("pass", "fail"):
+        context["steps.publish-light-perf.outputs.status"] = status
+        assert expression(upload["if"], context)
+        assert expression(gate["if"], context) == (status == "fail")
 
 
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])
@@ -5223,6 +5259,39 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
     ppu_ci = workflow("ppu-build-and-test.yaml")
     _assert_cluster_runner_container(ppu_ci["jobs"]["runtime-image"])
     _assert_cluster_runner_container(ppu_ci["jobs"]["gate"])
+    assert workflow("_ppu-build.yaml")["jobs"]["build"]["runs-on"] == "sail-cluster"
+    for prep_wf in (
+        "_ppu-model-tests.yaml",
+        "_ppu-recipe-fast-sanity.yaml",
+        "_ppu-recipe-model-sanity.yaml",
+    ):
+        _assert_cluster_runner_container(workflow(prep_wf)["jobs"]["prepare"])
+    model_sanity = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    assert model_sanity["runs-on"] == "sail-cluster"
+    assert model_sanity["container"] == {
+        "image": "ghcr.io/actions/actions-runner:latest"
+    }
+    wheel_ctx = {"inputs.build_run_id": "555", "github.run_id": "901"}
+    for leaf_wf, leaf_job_id in (
+        ("_ppu-pin-ut.yaml", "pin-unit-tests"),
+        ("_ppu-model-tests.yaml", "e2e"),
+        ("_ppu-recipe-fast-sanity.yaml", "sanity"),
+        ("_ppu-upstream-reuse.yaml", "upstream-reuse"),
+        ("_ppu-recipe-model-sanity.yaml", "sanity"),
+    ):
+        download = find_step(
+            workflow(leaf_wf)["jobs"][leaf_job_id]["steps"],
+            uses="actions/download-artifact@v4",
+        )
+        assert download["with"]["run-id"] == "${{ inputs.build_run_id }}"
+        assert download["with"]["name"] == "ppu-wheels-${{ inputs.build_run_id }}"
+        assert expression(download["with"]["run-id"], wheel_ctx) == "555"
+        rendered_name = re.sub(
+            r"\$\{\{.*?\}\}",
+            lambda match: str(expression(match[0], wheel_ctx)),
+            download["with"]["name"],
+        )
+        assert rendered_name == "ppu-wheels-555"
     ppu_ci_text = (WORKFLOWS / "ppu-build-and-test.yaml").read_text(encoding="utf-8")
     assert "8-ppu-m890p" not in ppu_ci_text
 
