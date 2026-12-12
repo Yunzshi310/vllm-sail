@@ -54,6 +54,43 @@ def test_scan_flags_unfiltered_git_queries(sink):
     assert scanner.scan_diff(patch(f"+{QUERY}{sink}\n")) == {scanner.WARNINGS[2]}
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        "--list",
+        "-l",
+        "list",
+        "--show-origin --list",
+        "--global -l | grep -i insteadOf",
+        "list --show-scope",
+        "--list | grep -i insteadOf",
+        "--get-regexp '^url'",
+        "--get-regexp '.*'",
+        "get --show-names --regexp '^url'",
+        "--system --name-only --get-regexp '^url'",
+        "-zl",
+    ],
+)
+def test_scan_flags_git_config_dumps(args):
+    assert scanner.scan_diff(patch(f"+git config {args}\n")) == {scanner.WARNINGS[2]}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        "--get core.ignorecase",
+        "get --all core.ignorecase",
+        "--unset-all url.example.insteadOf",
+        "unset --all url.example.insteadOf",
+        "set url.example.insteadOf example",
+        "--add url.example.insteadOf example",
+        "--get alias.list",
+    ],
+)
+def test_scan_allows_specific_reads_and_mutations(args):
+    assert not scanner.scan_diff(patch(f"+git config {args}\n"))
+
+
 def test_scan_ignores_deleted_and_context_lines_and_patch_headers():
     assert not scanner.scan_diff(
         patch(

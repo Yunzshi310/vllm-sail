@@ -29,7 +29,12 @@ REDACTION_LINES = {
 }
 
 GIT_CONFIG = re.compile(r"\bgit\s+(?:(?:--no-pager|-[cC]\s+\S+)\s+)*config\b[^|;&]*")
-MUTATION = re.compile(r"\s--(?:unset(?:-all)?|add|replace-all|remove-section)\b")
+# A full list or a regular-expression lookup can print rewrite keys even
+# when the command itself never mentions "url" or "insteadOf".
+CONFIG_DUMP = re.compile(r"\s(?:list|--list|-z?lz?|--(?:get-)?regexp)\b")
+MUTATION = re.compile(
+    r"\s(?:--(?:unset(?:-all)?|add|replace-all|remove-section)|set|unset|remove-section)\b"
+)
 # These existing queries are consumed by a loop or an exit-status check, not logged.
 CONSUMED_QUERIES = {
     "b/.github/workflows/_ppu-build.yaml": {
@@ -52,10 +57,8 @@ WARNINGS = (
 def unfiltered_query(line):
     for match in GIT_CONFIG.finditer(line):
         command = match[0].lower()
-        if not MUTATION.search(command) and (
-            "insteadof" in command
-            or ("--get-regexp" in command and re.search(r"\burl\\?\.", command))
-            or ("--list" in command and "insteadof" in line.lower())
+        if CONFIG_DUMP.search(command) or (
+            "insteadof" in command and not MUTATION.search(command)
         ):
             return True
     return False
