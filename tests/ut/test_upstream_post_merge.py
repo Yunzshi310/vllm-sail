@@ -9488,11 +9488,15 @@ def cpu_diagnostic_roots(tmp_path, monkeypatch):
     return sail_root, vllm_src
 
 
-def test_sdk_cpu_check_stops_at_patch_contracts(tmp_path, monkeypatch):
+def test_sdk_cpu_check_stops_at_max_stage(tmp_path, monkeypatch):
     calls = []
 
     def run(cmd, **kwargs):
         calls.append(cmd)
+        if cmd[1] == "-c" and "register_out_of_tree" in cmd[2]:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "ImportError: vllm_sail.register_out_of_tree"
+            )
         drift = Path(cmd[1]).name == "check_patch_drift.py"
         return subprocess.CompletedProcess(cmd, int(drift), "", "")
 
@@ -9509,12 +9513,142 @@ def test_sdk_cpu_check_stops_at_patch_contracts(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="max stage"):
         check(max_stage="wheel_build")
     assert not calls
+
+    # P1-1 counterexample + control: compat_check does not execute plugin registration,
+    # while plugin_registration executes registration and fails on register_out_of_tree.
+    assert check(max_stage="compat_check") == 0
+    assert len(calls) == 1
+    assert "check_vllm_compatibility" in calls[-1][2]
+    assert "register_out_of_tree" not in calls[-1][2]
+    assert _read_json(output)["status"] == "pass"
+
+    assert check(max_stage="plugin_registration") == 1
+    assert _read_json(output)["stage"] == "plugin_registration"
+
+    # Normal registration passes -> patch_contracts stops before patch_drift.
+    calls.clear()
+
+    def run_after_reg(cmd, **kwargs):
+        calls.append(cmd)
+        drift = Path(cmd[1]).name == "check_patch_drift.py"
+        return subprocess.CompletedProcess(cmd, int(drift), "", "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run_after_reg)
     assert check(max_stage="patch_contracts") == 0
     assert len(calls) == 2
     assert "tests/ut/test_patch_contracts.py" in calls[-1]
     assert _read_json(output)["status"] == "pass"
     assert check() == 1
     assert _read_json(output)["stage"] == "patch_drift"
+
+
+@pytest.mark.parametrize(
+    "fail_step,rc,expect_status,expect_cli_rc,expect_sail_issue",
+    [
+        ("patch_drift", 1, "fail", 1, True),
+        ("patch_drift", 2, "infra_error", 2, False),
+        ("patch_drift", -9, "infra_error", 2, False),
+        ("patch_contracts", 1, "fail", 1, True),
+        ("patch_contracts", -9, "infra_error", 2, False),
+        ("kernel_port_check", 2, "infra_error", 2, False),
+        ("compat_check", 1, "fail", 1, True),
+        ("compat_check", -9, "infra_error", 2, False),
+    ],
+)
+def test_sdk_cpu_check_infra_exit_codes_never_file_sail_issue(
+    tmp_path,
+    monkeypatch,
+    fail_step,
+    rc,
+    expect_status,
+    expect_cli_rc,
+    expect_sail_issue,
+):
+    def run(cmd, **kwargs):
+        if cmd[1] == "-c" and cmd[2] == "import sailify":
+            return subprocess.CompletedProcess(
+                cmd, 0 if fail_step == "kernel_port_check" else 1, "", ""
+            )
+        if cmd[1] == "-c":
+            code = rc if fail_step == "compat_check" else 0
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        if cmd[1:3] == ["-m", "pytest"]:
+            code = rc if fail_step == "patch_contracts" else 0
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        if Path(cmd[1]).name == "check_patch_drift.py":
+            code = rc if fail_step == "patch_drift" else 0
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        if Path(cmd[1]).name == "port_upstream_kernels.py":
+            code = rc if fail_step == "kernel_port_check" else 0
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    monkeypatch.setattr(
+        post_merge, "check_kernel_manifest_compatibility", lambda *_a, **_kw: []
+    )
+    probe_out = tmp_path / "probe.json"
+    got_rc = post_merge.run_sdk_cpu_fast_check(
+        vllm_src=tmp_path,
+        sail_root=tmp_path,
+        target_sha=VERIFIED_PIN,
+        verified_pin=VERIFIED_PIN,
+        output_json=probe_out,
+        max_stage="compat_check" if fail_step == "compat_check" else "",
+    )
+    assert got_rc == expect_cli_rc
+    probe_data = _read_json(probe_out)
+    assert probe_data["status"] == expect_status
+
+    bisect_res = post_merge.bisect_first_failing_sha(
+        last_green_sha=VERIFIED_PIN,
+        red_sha="b" * 40,
+        commits=["b" * 40],
+        probe_fn=lambda _sha: post_merge.ProbeOutcome(
+            status=probe_data["status"],
+            stage=probe_data["stage"],
+            target_signature=probe_data["target_signature"],
+            is_public_plugin_interface=bool(probe_data["is_public_plugin_interface"]),
+        ),
+    )
+    bisect_json = tmp_path / "bisect-result.json"
+    bisect_json.write_text(
+        json.dumps(
+            {
+                "bisect_status": bisect_res["bisect_status"],
+                "first_failing_sha": bisect_res["first_failing_sha"],
+                "last_good_sha": bisect_res["last_good_sha"],
+                "steps_executed": bisect_res["steps_executed"],
+                "probe_steps_on_range": bisect_res["probe_steps_on_range"],
+                "stage": bisect_res["winning_outcome"].stage,
+                "target_signature": bisect_res["winning_outcome"].target_signature,
+                "is_public_plugin_interface": bisect_res[
+                    "winning_outcome"
+                ].is_public_plugin_interface,
+                "history": bisect_res["history"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    public = tmp_path / "public"
+    assert (
+        _cli_call(
+            "publish",
+            gear="probe",
+            status="fail",
+            sail_sha="c" * 40,
+            upstream_sha="b" * 40,
+            cpu_status="fail",
+            bisect_result_json=bisect_json,
+            public_dir=public,
+        )
+        == 0
+    )
+    summary = _read_json(public / "public-summary.json")
+    assert summary["status"] == expect_status
+    issue = _read_json(public / "issue-payload.json")
+    assert issue["should_file_sail_issue"] is expect_sail_issue
+    assert issue["should_file_upstream_issue"] is False
 
 
 @pytest.mark.parametrize("command", ["cpu-check", "cpu-bisect-probe"])
