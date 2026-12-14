@@ -53,8 +53,6 @@ class PatchRecord:
     """True when the attribute did not previously exist (``allow_missing``)."""
     original_source: str | None = field(default=None, repr=False)
     """Source of the replaced original, when retrievable. Used for drift detection."""
-    conditional_rebind: bool = False
-    """Import-order-dependent rebind of a preloaded alias; only its provider is baselined."""
 
 
 #: Every patch installed in this process, in installation order.
@@ -162,7 +160,6 @@ def _patch_module_attribute(
     allow_wrapping: bool,
     reason: str,
     remove_when: str,
-    conditional_rebind: bool = False,
 ) -> Callable[[PatchTarget], PatchTarget]:
     """Replace a module-level function, class, Triton kernel, or other object.
 
@@ -212,7 +209,6 @@ def _patch_module_attribute(
                 kind="module",
                 was_missing=original_attribute is _MISSING,
                 original_source=original_source,
-                conditional_rebind=conditional_rebind,
             )
         )
         return replacement_attribute
@@ -280,7 +276,6 @@ def _patch_class_method(
     allow_wrapping: bool,
     reason: str,
     remove_when: str,
-    conditional_rebind: bool = False,
 ) -> Callable[[PatchTarget], PatchTarget]:
     """Replace a class method or property through a dotted attribute path."""
     target_class_path, separator, target_attribute_name = (
@@ -340,7 +335,6 @@ def _patch_class_method(
                 kind="class",
                 was_missing=original_attribute is _MISSING,
                 original_source=original_source,
-                conditional_rebind=conditional_rebind,
             )
         )
         return cast(PatchTarget, replacement_class_attribute)
@@ -356,7 +350,6 @@ def patch(
     remove_when: str,
     allow_missing: bool = False,
     allow_wrapping: bool = False,
-    conditional_rebind: bool = False,
 ) -> Callable[[PatchTarget], PatchTarget]:
     """Create a patch decorator for a module attribute or class attribute.
 
@@ -378,8 +371,6 @@ def patch(
             when the replacement's ``__wrapped__`` is the current target, as
             set by ``functools.wraps``. Duplicate installation and unrelated
             replacements still fail; each wrapper records its immediate original.
-        conditional_rebind: Track a preloaded alias without fingerprinting it
-            separately from its canonical provider.
 
     Raises:
         RuntimeError: The target is already patched.
@@ -397,7 +388,6 @@ def patch(
             allow_wrapping=allow_wrapping,
             reason=reason,
             remove_when=remove_when,
-            conditional_rebind=conditional_rebind,
         )
     return _patch_module_attribute(
         target_module_path,
@@ -406,7 +396,6 @@ def patch(
         allow_wrapping=allow_wrapping,
         reason=reason,
         remove_when=remove_when,
-        conditional_rebind=conditional_rebind,
     )
 
 
@@ -418,7 +407,6 @@ def patch_value(
     reason: str,
     remove_when: str,
     allow_missing: bool = False,
-    conditional_rebind: bool = False,
 ) -> Any:
     """Install a *data* value as a module attribute, with patch bookkeeping.
 
@@ -459,7 +447,6 @@ def patch_value(
             kind="value",
             was_missing=original_attribute is _MISSING,
             original_source=None,
-            conditional_rebind=conditional_rebind,
         )
     )
     return value

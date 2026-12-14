@@ -14,8 +14,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 BASELINE = ROOT / "tools" / "patch_baseline.json"
 ADDITIVE = "additive"
-if str(ROOT) not in sys.path:
-    sys.path.append(str(ROOT))
+sys.path.insert(0, str(ROOT))
 
 from tools._common import PatchEnvironmentError, load_patch_records  # noqa: E402
 
@@ -28,8 +27,6 @@ def opaque_target_id(target: str) -> str:
 def _fingerprints(records: list[Any]) -> dict[str, str]:
     result: dict[str, str] = {}
     for record in records:
-        if getattr(record, "conditional_rebind", False):
-            continue
         result[record.target] = (
             ADDITIVE
             if record.original_source is None
