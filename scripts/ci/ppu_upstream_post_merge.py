@@ -6983,6 +6983,18 @@ def run_sdk_cpu_fast_check(
         )
         if port_check.returncode != 0:
             is_infra = _is_cpu_check_infra_returncode(port_check.returncode)
+            # port_upstream_kernels.py returns 2 for both environment/CLI setup
+            # failures and deterministic PortError/ManifestError drift diagnostics.
+            if (
+                port_check.returncode == 2
+                and re.search(r"(?m)^ERROR:\s+\S", port_check.stderr)
+                and not re.search(
+                    r"(?m)^(?:usage:\s+|ERROR: .* has no csrc/ directory$"
+                    r"|ERROR: porting a kernel corpus requires the sailify translator)",
+                    port_check.stderr,
+                )
+            ):
+                is_infra = False
             combined_port = (port_check.stderr + "\n" + port_check.stdout).strip() or (
                 f"ERROR: port_upstream_kernels --check exited with rc={port_check.returncode}"
             )

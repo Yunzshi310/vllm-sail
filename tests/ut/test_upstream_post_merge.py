@@ -9542,24 +9542,76 @@ def test_sdk_cpu_check_stops_at_max_stage(tmp_path, monkeypatch):
     assert _read_json(output)["stage"] == "patch_drift"
 
 
+@pytest.mark.parametrize("gear", ["probe", "rc_qualify"])
 @pytest.mark.parametrize(
-    "fail_step,rc,expect_status,expect_cli_rc,expect_sail_issue",
+    "fail_step,rc,stderr,expect_status,expect_cli_rc,expect_sail_issue",
     [
-        ("patch_drift", 1, "fail", 1, True),
-        ("patch_drift", 2, "infra_error", 2, False),
-        ("patch_drift", -9, "infra_error", 2, False),
-        ("patch_contracts", 1, "fail", 1, True),
-        ("patch_contracts", -9, "infra_error", 2, False),
-        ("kernel_port_check", 2, "infra_error", 2, False),
-        ("compat_check", 1, "fail", 1, True),
-        ("compat_check", -9, "infra_error", 2, False),
+        ("patch_drift", 1, "", "fail", 1, True),
+        ("patch_drift", 2, "", "infra_error", 2, False),
+        ("patch_drift", -9, "", "infra_error", 2, False),
+        ("patch_contracts", 1, "", "fail", 1, True),
+        ("patch_contracts", -9, "", "infra_error", 2, False),
+        pytest.param(
+            "kernel_port_check",
+            2,
+            "WARNING: cannot determine the ref of /tmp/vllm; the manifest pins v0.1\n"
+            "ERROR: overlay.replace_text in csrc/moe/grouped_topk_kernels.cu: "
+            "expected exactly one occurrence of 'return hggc::std::isfinite(val);', "
+            "found 0; review upstream drift\n",
+            "fail",
+            1,
+            True,
+            id="kernel-overlay-drift",
+        ),
+        pytest.param(
+            "kernel_port_check",
+            2,
+            "ERROR: unterminated _C registration block\n",
+            "fail",
+            1,
+            True,
+            id="kernel-binding-drift",
+        ),
+        pytest.param(
+            "kernel_port_check",
+            2,
+            "ERROR: /tmp/vllm has no csrc/ directory\n",
+            "infra_error",
+            2,
+            False,
+            id="kernel-missing-csrc",
+        ),
+        pytest.param(
+            "kernel_port_check",
+            2,
+            "ERROR: porting a kernel corpus requires the sailify translator\n",
+            "infra_error",
+            2,
+            False,
+            id="kernel-missing-translator",
+        ),
+        pytest.param(
+            "kernel_port_check",
+            2,
+            "usage: port_upstream_kernels.py [-h] --vllm-src VLLM_SRC [--check]\n",
+            "infra_error",
+            2,
+            False,
+            id="kernel-cli-usage",
+        ),
+        ("kernel_port_check", 2, "", "infra_error", 2, False),
+        ("kernel_port_check", -9, "", "infra_error", 2, False),
+        ("compat_check", 1, "", "fail", 1, True),
+        ("compat_check", -9, "", "infra_error", 2, False),
     ],
 )
 def test_sdk_cpu_check_infra_exit_codes_never_file_sail_issue(
     tmp_path,
     monkeypatch,
+    gear,
     fail_step,
     rc,
+    stderr,
     expect_status,
     expect_cli_rc,
     expect_sail_issue,
@@ -9580,7 +9632,7 @@ def test_sdk_cpu_check_infra_exit_codes_never_file_sail_issue(
             return subprocess.CompletedProcess(cmd, code, "", "")
         if Path(cmd[1]).name == "port_upstream_kernels.py":
             code = rc if fail_step == "kernel_port_check" else 0
-            return subprocess.CompletedProcess(cmd, code, "", "")
+            return subprocess.CompletedProcess(cmd, code, "", stderr)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(post_merge.subprocess, "run", run)
@@ -9599,17 +9651,36 @@ def test_sdk_cpu_check_infra_exit_codes_never_file_sail_issue(
     assert got_rc == expect_cli_rc
     probe_data = _read_json(probe_out)
     assert probe_data["status"] == expect_status
+    assert probe_data["stage"] == fail_step
+
+    outcome = post_merge.ProbeOutcome(
+        status=probe_data["status"],
+        stage=probe_data["stage"],
+        target_signature=probe_data["target_signature"],
+        is_public_plugin_interface=bool(probe_data["is_public_plugin_interface"]),
+    )
+    midpoint = "a" * 40
+    red = "b" * 40
+    midpoint_res = post_merge.bisect_first_failing_sha(
+        last_green_sha=VERIFIED_PIN,
+        red_sha=red,
+        commits=[midpoint, red],
+        probe_fn=lambda sha: (
+            post_merge.ProbeOutcome(status="pass") if sha == VERIFIED_PIN else outcome
+        ),
+    )
+    if expect_status == "infra_error":
+        assert midpoint_res["bisect_status"] == "aborted_infra_error"
+        assert midpoint_res["first_failing_sha"] == ""
+    else:
+        assert midpoint_res["bisect_status"] == "converged"
+        assert midpoint_res["first_failing_sha"] == midpoint
 
     bisect_res = post_merge.bisect_first_failing_sha(
         last_green_sha=VERIFIED_PIN,
-        red_sha="b" * 40,
-        commits=["b" * 40],
-        probe_fn=lambda _sha: post_merge.ProbeOutcome(
-            status=probe_data["status"],
-            stage=probe_data["stage"],
-            target_signature=probe_data["target_signature"],
-            is_public_plugin_interface=bool(probe_data["is_public_plugin_interface"]),
-        ),
+        red_sha=red,
+        commits=[red],
+        probe_fn=lambda _sha: outcome,
     )
     bisect_json = tmp_path / "bisect-result.json"
     bisect_json.write_text(
@@ -9634,10 +9705,11 @@ def test_sdk_cpu_check_infra_exit_codes_never_file_sail_issue(
     assert (
         _cli_call(
             "publish",
-            gear="probe",
+            gear=gear,
+            rc_tag="v0.20.0rc1" if gear == "rc_qualify" else "",
             status="fail",
             sail_sha="c" * 40,
-            upstream_sha="b" * 40,
+            upstream_sha=red,
             cpu_status="fail",
             bisect_result_json=bisect_json,
             public_dir=public,
