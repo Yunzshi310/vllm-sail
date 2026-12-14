@@ -8534,6 +8534,61 @@ def test_pre_smoke_infra_and_split_cpu_preservation():
     assert split_ppu_infra["probe_history"][0]["cpu_status"] == "pass"
 
 
+@pytest.mark.parametrize(
+    "stage,control_status,control_stage,deterministic",
+    [
+        ("patch_drift", "fail", "patch_drift", True),
+        ("patch_drift", "fail", "", True),
+        ("patch_drift", "infra_error", "patch_drift", False),
+        ("patch_drift", None, "", False),
+        ("patch_drift", "fail", "plugin_registration", False),
+        ("plugin_registration", "fail", "patch_drift", False),
+    ],
+)
+def test_publish_baseline_control_failure(
+    tmp_path, stage, control_status, control_stage, deterministic
+):
+    bisect = tmp_path / "bisect-result.json"
+    meta = {"bisect_status": "baseline_control_failed", "stage": stage}
+    if control_status is not None:
+        meta["history"] = [
+            {
+                "sha": VERIFIED_PIN,
+                "role": "baseline_control",
+                "status": control_status,
+                "stage": control_stage,
+            }
+        ]
+    bisect.write_text(json.dumps(meta), encoding="utf-8")
+    public = tmp_path / "public"
+    assert (
+        _cli_call(
+            "publish",
+            gear="probe",
+            status="fail",
+            sail_sha="c" * 40,
+            upstream_sha="b" * 40,
+            cpu_status="fail",
+            bisect_result_json=bisect,
+            public_dir=public,
+        )
+        == 0
+    )
+    summary = _read_json(public / "public-summary.json")
+    assert summary["status"] == ("fail" if deterministic else "infra_error")
+    assert summary["triage"]["classification"] == (
+        "sail_internal_patch_drift" if deterministic else "infra_error"
+    )
+    issue = _read_json(public / "issue-payload.json")
+    assert issue["should_file_sail_issue"] is deterministic
+    assert issue["should_file_upstream_issue"] is False
+    note = (
+        "- **Bisect baseline control:** verified pin also failed deterministically "
+        "(`baseline_control_failed`)"
+    )
+    assert (note in issue["body"]) is deterministic
+
+
 def test_baseline_control_failure_downgrades_published_ppu_verdict(tmp_path):
     target_sha, sail_sha = "b" * 40, "c" * 40
     # PPU bisect hitting baseline_control_failed downgrades ppu_status to infra_error too.
@@ -9226,6 +9281,27 @@ def test_cpu_bisect_installs_required_sail_wheel_after_vllm(
         assert _read_json(fail_out)["status"] == "infra_error"
 
 
+def test_ci_wires_cpu_stage_limit_and_verified_pin_drift_gate(canary_jobs):
+    cpu_step = next(
+        step["run"]
+        for step in canary_jobs["cpu-fast-check"]["steps"]
+        if step.get("id") == "check"
+    )
+    assert "export BISECT_MAX_STAGE" in cpu_step
+    assert 'stage_arg=(--max-stage "${BISECT_MAX_STAGE}")' in cpu_step
+    probe_cmd = cpu_step.split("probe_cmd='", 1)[1].split("'", 1)[0]
+    assert "cpu-bisect-probe" in probe_cmd and '"${stage_arg[@]}"' in probe_cmd
+
+    pin_script = (REPO_ROOT / "scripts/ci/ppu_pin_ut.sh").read_text(encoding="utf-8")
+    _, _, installed_checks = pin_script.partition("cd /tmp\n")
+    installed_checks = installed_checks.partition('cd "${ROOT_DIR}"')[0]
+    assert (
+        'if [[ "${EXPECTED_VLLM_COMMIT}" == "${VERIFIED_VLLM_COMMIT}" ]]; then\n'
+        '    python "${ROOT_DIR}/tools/check_patch_drift.py"\n'
+        "fi\n"
+    ) in installed_checks
+
+
 def test_canary_cpu_fast_check_shell_routes_dependency_and_wheel_failures(
     tmp_path, canary_jobs
 ):
@@ -9410,6 +9486,72 @@ def cpu_diagnostic_roots(tmp_path, monkeypatch):
     (vllm_src / "requirements" / "common.txt").write_text("six\n", encoding="utf-8")
 
     return sail_root, vllm_src
+
+
+def test_sdk_cpu_check_stops_at_patch_contracts(tmp_path, monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        drift = Path(cmd[1]).name == "check_patch_drift.py"
+        return subprocess.CompletedProcess(cmd, int(drift), "", "")
+
+    monkeypatch.setattr(post_merge.subprocess, "run", run)
+    output = tmp_path / "cpu-result.json"
+    check = partial(
+        post_merge.run_sdk_cpu_fast_check,
+        vllm_src=tmp_path,
+        sail_root=tmp_path,
+        target_sha=VERIFIED_PIN,
+        verified_pin=VERIFIED_PIN,
+        output_json=output,
+    )
+    with pytest.raises(ValueError, match="max stage"):
+        check(max_stage="wheel_build")
+    assert not calls
+    assert check(max_stage="patch_contracts") == 0
+    assert len(calls) == 2
+    assert "tests/ut/test_patch_contracts.py" in calls[-1]
+    assert _read_json(output)["status"] == "pass"
+    assert check() == 1
+    assert _read_json(output)["stage"] == "patch_drift"
+
+
+@pytest.mark.parametrize("command", ["cpu-check", "cpu-bisect-probe"])
+@pytest.mark.parametrize("max_stage", [None, " ", "patch_contracts"])
+def test_cpu_cli_forwards_nonempty_max_stage(tmp_path, monkeypatch, command, max_stage):
+    calls = []
+
+    def check(**kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(post_merge, "run_sdk_cpu_fast_check", check)
+    monkeypatch.setattr(
+        post_merge.subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    monkeypatch.setattr(post_merge, "_ensure_numpy_binary_compat", lambda **kwargs: 0)
+    source_args = (
+        {"vllm_src": tmp_path, "target_sha": VERIFIED_PIN}
+        if command == "cpu-check"
+        else {"vllm_repo": tmp_path, "candidate_sha": VERIFIED_PIN}
+    )
+    assert (
+        _cli_call(
+            command,
+            output_json=tmp_path / "result.json",
+            max_stage=max_stage,
+            **source_args,
+        )
+        == 0
+    )
+    (kwargs,) = calls
+    if max_stage and max_stage.strip():
+        assert kwargs["max_stage"] == max_stage
+    else:
+        assert "max_stage" not in kwargs
 
 
 def test_sdk_cpu_check_redacts_tracebacks_and_keeps_pass_schema(

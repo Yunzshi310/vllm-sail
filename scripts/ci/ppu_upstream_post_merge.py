@@ -113,6 +113,12 @@ SAIL_INTERNAL_ONLY_STAGES = frozenset(
         "kernel_port_check",
     }
 )
+CPU_FAST_CHECK_STAGE_ORDER = (
+    "plugin_registration",
+    "patch_contracts",
+    "patch_drift",
+    "kernel_port_check",
+)
 VALID_NON_PPU_REPRO_MODES = ("cpu_empty_build", "stub_plugin_cpu")
 VALID_REPRO_KINDS = (
     "cpu_empty_build",
@@ -5326,6 +5332,27 @@ def verify_non_ppu_reproducer(
     )
 
 
+def _is_deterministic_sail_baseline_failure(bisect_meta: dict[str, Any]) -> bool:
+    if (
+        bisect_meta.get("bisect_status") != "baseline_control_failed"
+        or str(bisect_meta.get("stage") or "").strip() not in SAIL_INTERNAL_ONLY_STAGES
+    ):
+        return False
+    history = bisect_meta.get("history")
+    if not isinstance(history, list):
+        return False
+    for entry in history:
+        if (
+            isinstance(entry, dict)
+            and entry.get("role") == "baseline_control"
+            and entry.get("status") == "fail"
+        ):
+            entry_stage = str(entry.get("stage") or "").strip()
+            if not entry_stage or entry_stage in SAIL_INTERNAL_ONLY_STAGES:
+                return True
+    return False
+
+
 def classify_failure(
     outcome: ProbeOutcome,
     *,
@@ -5655,6 +5682,7 @@ def render_sail_bucket_issue(
     stage: str,
     target_signature: str,
     run_url: str = "",
+    baseline_control_failed: bool = False,
 ) -> tuple[str, str]:
     """Render ``(title, body)`` for bucketed tracking inside ``vllm-project/vllm-sail``."""
     safe_stage = stage if stage in VALID_STAGES else "patch_drift"
@@ -5682,6 +5710,11 @@ def render_sail_bucket_issue(
         f"- **Tested `vllm-sail` SHA:** `{sail}`",
         f"- **Container image digest:** `{img}`",
     ]
+    if baseline_control_failed:
+        lines.append(
+            "- **Bisect baseline control:** verified pin also failed deterministically "
+            "(`baseline_control_failed`)"
+        )
     if safe_url:
         lines.append(f"- **Public Actions run:** {safe_url}")
     body = "\n".join(lines) + "\n"
@@ -5715,6 +5748,7 @@ def publish_sanitized_channels(
     non_ppu_repro: NonPpuReproEvidence | None = None,
     first_failing_author: str = "",
     known_soft_drift_count: int = 0,
+    baseline_control_failed: bool = False,
     run_url: str = "",
     public_dir: Path,
     step_summary_path: Path | None = None,
@@ -5799,6 +5833,7 @@ def publish_sanitized_channels(
             stage=triage["stage"],
             target_signature=triage["target_signature"],
             run_url=safe_url,
+            baseline_control_failed=baseline_control_failed,
         )
 
     public_summary: dict[str, Any] = {
@@ -6599,6 +6634,18 @@ if not any(
 """
 
 
+def _cpu_fast_check_stage_rank(max_stage: str) -> int | None:
+    stage = max_stage.strip()
+    if not stage:
+        return None
+    if stage == "compat_check":
+        return 0
+    try:
+        return CPU_FAST_CHECK_STAGE_ORDER.index(stage)
+    except ValueError:
+        raise ValueError(f"invalid CPU fast-check max stage: {max_stage!r}") from None
+
+
 def run_sdk_cpu_fast_check(
     *,
     vllm_src: Path,
@@ -6608,8 +6655,10 @@ def run_sdk_cpu_fast_check(
     previous_baseline: Path | None = None,
     output_json: Path,
     python_exe: str = sys.executable,
+    max_stage: str = "",
 ) -> int:
     """Execute SDK-container CPU compatibility checks against ``vllm_src``."""
+    max_rank = _cpu_fast_check_stage_rank(max_stage)
     target = _require_sha1(target_sha, "target_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
     env = dict(os.environ)
@@ -6714,6 +6763,9 @@ def run_sdk_cpu_fast_check(
                 traceback_excerpt=tb_excerpt,
             )
 
+        if max_rank is not None and max_rank <= 0:
+            return _write_result(ProbeOutcome(status="pass"))
+
         # Step 2: static upstream_source AST contract checks
         contracts = subprocess.run(
             [
@@ -6756,6 +6808,9 @@ def run_sdk_cpu_fast_check(
                 error_summary=err_sum,
                 traceback_excerpt=tb_excerpt,
             )
+
+        if max_rank is not None and max_rank <= 1:
+            return _write_result(ProbeOutcome(status="pass"))
 
         # Step 3: check_patch_drift.py (incremental vs known baseline soft drift)
         drift_json = output_json.parent / "patch-drift-eval.json"
@@ -6826,6 +6881,9 @@ def run_sdk_cpu_fast_check(
             error_summary=err_sum,
             traceback_excerpt=tb_excerpt,
         )
+
+    if max_rank is not None and max_rank <= 2:
+        return _write_result(ProbeOutcome(status="pass"))
 
     # Step 4: Tier-A kernel manifest & op schema parity (+ sailify port --check if installed)
     kernel_problems = check_kernel_manifest_compatibility(vllm_src, sail_root=sail_root)
@@ -8468,8 +8526,10 @@ def run_cpu_bisect_probe(
     output_json: Path,
     python_exe: str | None = None,
     timeout_sec: int = 900,
+    max_stage: str = "",
 ) -> int:
     """Install and run SDK CPU fast check for ``candidate_sha`` in an isolated worktree."""
+    _cpu_fast_check_stage_rank(max_stage)
     py_exe = python_exe or sys.executable
     cand = _require_sha1(candidate_sha, "candidate_sha")
     pin = _require_sha1(verified_pin, "verified_pin")
@@ -8709,6 +8769,7 @@ def run_cpu_bisect_probe(
                 previous_baseline=previous_baseline,
                 output_json=output_json,
                 python_exe=py_exe,
+                **({"max_stage": max_stage} if max_stage.strip() else {}),
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
             err_sum, tb_excerpt = _capture_and_emit_cpu_diagnostic(
@@ -9830,6 +9891,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu.add_argument("--max-stage", default="")
     p_cpu.add_argument("--output-json", type=Path, required=True)
 
     p_cpu_deps = sub.add_parser("install-cpu-deps")
@@ -9971,6 +10033,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--verified-pin-file", type=Path, default=DEFAULT_VERIFIED_PIN_FILE
     )
     p_cpu_probe.add_argument("--previous-baseline", type=Path, default=None)
+    p_cpu_probe.add_argument("--max-stage", default="")
     p_cpu_probe.add_argument("--pip-index-url", default="")
     p_cpu_probe.add_argument("--output-json", type=Path, required=True)
     p_cpu_probe.add_argument("--timeout-sec", type=int, default=900)
@@ -10030,6 +10093,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             output_json=args.output_json,
             python_exe=sys.executable,
             timeout_sec=args.timeout_sec,
+            **({"max_stage": args.max_stage} if args.max_stage.strip() else {}),
         )
 
     if args.command == "ppu-bisect-probe":
@@ -10137,6 +10201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verified_pin=verified_pin,
             previous_baseline=args.previous_baseline,
             output_json=args.output_json,
+            **({"max_stage": args.max_stage} if args.max_stage.strip() else {}),
         )
 
     if args.command == "install-cpu-deps":
@@ -10522,13 +10587,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (OSError, ValueError):
                 non_ppu_repro = None
 
+        det_sail_baseline_fail = _is_deterministic_sail_baseline_failure(bisect_meta)
+        bisect_status = bisect_meta.get("bisect_status")
         effective_status = args.status
         if (
             cpu_meta.get("status") == "infra_error"
-            or bisect_meta.get("bisect_status")
-            in (
-                "baseline_control_failed",
-                "aborted_infra_error",
+            or bisect_status == "aborted_infra_error"
+            or (
+                bisect_status == "baseline_control_failed"
+                and not det_sail_baseline_fail
             )
             or (
                 args.failure_stage == "wheel_build"
@@ -10547,9 +10614,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ):
             effective_cpu_status = str(cpu_meta["status"])
         effective_ppu_status = args.ppu_status
-        if effective_ppu_status == "fail" and bisect_meta.get("bisect_status") in (
-            "baseline_control_failed",
-            "aborted_infra_error",
+        if (
+            effective_ppu_status == "fail"
+            and bisect_status in ("baseline_control_failed", "aborted_infra_error")
+            and not det_sail_baseline_fail
         ):
             effective_ppu_status = "infra_error"
         measured_stage = str(
@@ -10663,6 +10731,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             non_ppu_repro=non_ppu_repro,
             first_failing_author=resolved_author,
             known_soft_drift_count=soft_drift,
+            baseline_control_failed=det_sail_baseline_fail,
             run_url=args.run_url,
             public_dir=args.public_dir,
             step_summary_path=args.step_summary,
