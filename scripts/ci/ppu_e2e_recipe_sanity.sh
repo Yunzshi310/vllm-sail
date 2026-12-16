@@ -273,9 +273,7 @@ SAFE_VERSION_RE = re.compile(
 BASE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
 )
-SAFE_PKG_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 SAFE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
-EXTRA_RUNTIME_PACKAGES = ("flashinfer-python", "flashinfer", "sailify")
 
 
 def sanitize_version(value: object) -> str | None:
@@ -307,33 +305,14 @@ if not versions["vllm"] or not versions["vllm_sail"]:
     raise SystemExit("Unable to determine installed vllm/vllm_sail versions")
 
 stack_data = {}
-if image_stack_arg:
-    stack_path = Path(image_stack_arg)
-    if stack_path.is_file() and not stack_path.is_symlink():
-        try:
-            loaded = json.loads(stack_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                stack_data = loaded
-        except (OSError, ValueError):
-            stack_data = {}
-
-raw_stack_pkgs = stack_data.get("packages")
-if isinstance(raw_stack_pkgs, dict):
-    for pkg_name, pkg_ver in raw_stack_pkgs.items():
-        if (
-            isinstance(pkg_name, str)
-            and SAFE_PKG_NAME_RE.fullmatch(pkg_name)
-            and not versions.get(pkg_name)
-        ):
-            clean_ver = sanitize_version(pkg_ver)
-            if clean_ver:
-                versions[pkg_name] = clean_ver
-
-for pkg_name in EXTRA_RUNTIME_PACKAGES:
+if image_stack_arg and Path(image_stack_arg).is_file():
+    stack_data = json.loads(Path(image_stack_arg).read_text(encoding="utf-8"))
+for pkg_name, pkg_ver in (stack_data.get("packages") or {}).items():
     if not versions.get(pkg_name):
-        clean_ver = safe_version(pkg_name)
-        if clean_ver:
-            versions[pkg_name] = clean_ver
+        versions[pkg_name] = sanitize_version(pkg_ver)
+for pkg_name in ("flashinfer-python", "flashinfer", "sailify"):
+    if not versions.get(pkg_name):
+        versions[pkg_name] = safe_version(pkg_name)
 
 fingerprint = {
     "schema": 1,
