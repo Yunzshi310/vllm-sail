@@ -397,3 +397,128 @@ def test_prebuilt_image_mode_rejects_unsafe_inputs(
     assert expected_msg in proc.stderr
     assert calls == []
     assert not (results / "provenance.json").exists()
+
+
+def test_platform_check_records_image_stack_into_runtime_fingerprint(tmp_path):
+    """Ensure runtime-fingerprint.json & provenance.json retain SDK/torch hashes and sanitized stack package versions."""
+    script = (ROOT / ENTRYPOINT).read_text(encoding="utf-8")
+    marker = "record_phase platform_check\n"
+    start = script.index(marker) + len(marker)
+    py_start = script.index("<<'PY'\n", start) + len("<<'PY'\n")
+    py_end = script.index("\nPY\n", py_start)
+    snippet = script[py_start:py_end]
+
+    stubs = tmp_path / "stubs"
+    (stubs / "torch" / "cuda").mkdir(parents=True)
+    (stubs / "torch" / "__init__.py").write_text(
+        "__version__ = '2.13.0'\nfrom . import cuda\n", encoding="utf-8"
+    )
+    (stubs / "torch" / "cuda" / "__init__.py").write_text(
+        "def is_available():\n    return True\n", encoding="utf-8"
+    )
+    (stubs / "vllm" / "platforms").mkdir(parents=True)
+    (stubs / "vllm" / "__init__.py").write_text(
+        "__version__ = '0.35.0rc1.dev734'\n", encoding="utf-8"
+    )
+    (stubs / "vllm" / "platforms" / "__init__.py").write_text(
+        "class _P:\n    def is_ppu(self): return True\ncurrent_platform = _P()\n",
+        encoding="utf-8",
+    )
+    (stubs / "vllm_sail").mkdir(parents=True)
+    (stubs / "vllm_sail" / "__init__.py").write_text(
+        "__version__ = '0.32.0rc2.dev196+g2cb0960'\n", encoding="utf-8"
+    )
+    (stubs / "vllm_sail" / "compat.py").write_text(
+        "def check_vllm_compatibility(force=True, strict=True): pass\n",
+        encoding="utf-8",
+    )
+    # Minimal dist-info for sailify to test EXTRA_RUNTIME_PACKAGES discovery.
+    dist_info = stubs / "sailify-0.9.1.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: sailify\nVersion: 0.9.1\n", encoding="utf-8"
+    )
+
+    results = tmp_path / "results"
+    results.mkdir()
+    (results / "provenance.json").write_text('{"schema": 1}\n', encoding="utf-8")
+    sdk_sha = "1" * 64
+    torch_sha = "2" * 64
+    image_digest = "@sha256:" + "3" * 64
+    image_id = "sha256:" + "4" * 64
+    stack_file = tmp_path / "image-stack.json"
+    stack_file.write_text(
+        json.dumps(
+            {
+                "sdk_sha256": sdk_sha,
+                "torch_sha256": torch_sha,
+                "packages": {
+                    "pla": "2.2.2+eda543",
+                    "acext": "0.4.1+private.internal",
+                    "deep-gemm": "2.1.0",
+                    "../bad-key": "1.0.0",
+                    "bad-ver": "not-a-version",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(results),
+            "false",
+            image_digest,
+            image_id,
+            str(stack_file),
+        ],
+        cwd=tmp_path,
+        input=snippet,
+        env={**os.environ, "PYTHONPATH": str(stubs)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    fp = json.loads((results / "runtime-fingerprint.json").read_text(encoding="utf-8"))
+    assert fp["sdk_sha256"] == sdk_sha
+    assert fp["torch_sha256"] == torch_sha
+    assert fp["versions"]["pla"] == "2.2.2+eda543"
+    assert fp["versions"]["acext"] == "0.4.1"
+    assert fp["versions"]["deep-gemm"] == "2.1.0"
+    assert fp["versions"]["sailify"] == "0.9.1"
+    assert "../bad-key" not in fp["versions"]
+    assert "bad-ver" not in fp["versions"]
+    assert "private.internal" not in (results / "runtime-fingerprint.json").read_text(
+        encoding="utf-8"
+    )
+    prov = json.loads((results / "provenance.json").read_text(encoding="utf-8"))
+    assert prov["sdk_sha256"] == sdk_sha
+    assert prov["torch_sha256"] == torch_sha
+    assert prov["runtime_versions"] == fp["versions"]
+
+    # Symlinked image-stack.json must be ignored without failing platform_check.
+    link_stack = tmp_path / "link-stack.json"
+    link_stack.symlink_to(stack_file)
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            "-",
+            str(results),
+            "false",
+            image_digest,
+            image_id,
+            str(link_stack),
+        ],
+        cwd=tmp_path,
+        input=snippet,
+        env={**os.environ, "PYTHONPATH": str(stubs)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    fp2 = json.loads((results / "runtime-fingerprint.json").read_text(encoding="utf-8"))
+    assert "sdk_sha256" not in fp2 and "pla" not in fp2["versions"]

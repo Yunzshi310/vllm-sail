@@ -248,7 +248,7 @@ cd /tmp
 unset PYTHONPATH
 
 record_phase platform_check
-python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" <<'PY'
+python - "${RESULTS_DIR}" "${SKIP_WHEEL_INSTALL}" "${PPU_CI_RUNTIME_IMAGE_DIGEST:-}" "${PPU_CI_RUNTIME_IMAGE_ID:-}" "${image_stack}" <<'PY'
 import json
 import re
 import sys
@@ -266,19 +266,19 @@ assert current_platform.is_ppu(), f"expected PPU platform, got {current_platform
 assert torch.cuda.is_available(), "PPU device required"
 
 results_dir, skip_wheel_install, image_digest, image_id = sys.argv[1:5]
+image_stack_arg = sys.argv[5] if len(sys.argv) > 5 else ""
 SAFE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}(?:\+[A-Za-z0-9_-]{1,24})?"
 )
 BASE_VERSION_RE = re.compile(
     r"\d+(?:\.\d+){1,3}(?:(?:a|b|rc|\.post|\.dev)\d+){0,2}"
 )
+SAFE_PKG_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+SAFE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+EXTRA_RUNTIME_PACKAGES = ("flashinfer-python", "flashinfer", "sailify")
 
 
-def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
-    try:
-        value = metadata.version(dist_name)
-    except metadata.PackageNotFoundError:
-        value = fallback
+def sanitize_version(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     if SAFE_VERSION_RE.fullmatch(value):
@@ -290,6 +290,14 @@ def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
     return None
 
 
+def safe_version(dist_name: str, fallback: str | None = None) -> str | None:
+    try:
+        value = metadata.version(dist_name)
+    except metadata.PackageNotFoundError:
+        value = fallback
+    return sanitize_version(value)
+
+
 versions = {
     "vllm": safe_version("vllm", getattr(vllm, "__version__", None)),
     "vllm_sail": safe_version("vllm-sail", getattr(vllm_sail, "__version__", None)),
@@ -298,6 +306,35 @@ versions = {
 if not versions["vllm"] or not versions["vllm_sail"]:
     raise SystemExit("Unable to determine installed vllm/vllm_sail versions")
 
+stack_data = {}
+if image_stack_arg:
+    stack_path = Path(image_stack_arg)
+    if stack_path.is_file() and not stack_path.is_symlink():
+        try:
+            loaded = json.loads(stack_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                stack_data = loaded
+        except (OSError, ValueError):
+            stack_data = {}
+
+raw_stack_pkgs = stack_data.get("packages")
+if isinstance(raw_stack_pkgs, dict):
+    for pkg_name, pkg_ver in raw_stack_pkgs.items():
+        if (
+            isinstance(pkg_name, str)
+            and SAFE_PKG_NAME_RE.fullmatch(pkg_name)
+            and not versions.get(pkg_name)
+        ):
+            clean_ver = sanitize_version(pkg_ver)
+            if clean_ver:
+                versions[pkg_name] = clean_ver
+
+for pkg_name in EXTRA_RUNTIME_PACKAGES:
+    if not versions.get(pkg_name):
+        clean_ver = safe_version(pkg_name)
+        if clean_ver:
+            versions[pkg_name] = clean_ver
+
 fingerprint = {
     "schema": 1,
     "install_mode": "prebuilt_image" if skip_wheel_install == "true" else "wheel_overlay",
@@ -305,6 +342,11 @@ fingerprint = {
     "runtime_image_id": image_id if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) else None,
     "versions": {k: v for k, v in versions.items() if v is not None},
 }
+for sha_key in ("sdk_sha256", "torch_sha256"):
+    raw_sha = stack_data.get(sha_key)
+    if isinstance(raw_sha, str) and SAFE_SHA256_RE.fullmatch(raw_sha):
+        fingerprint[sha_key] = raw_sha
+
 results_path = Path(results_dir)
 (results_path / "runtime-fingerprint.json").write_text(
     json.dumps(fingerprint, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -315,6 +357,9 @@ if provenance_path.is_file() and not provenance_path.is_symlink():
     provenance["runtime_versions"] = fingerprint["versions"]
     if fingerprint["runtime_image_digest"]:
         provenance["runtime_image_digest"] = fingerprint["runtime_image_digest"]
+    for sha_key in ("sdk_sha256", "torch_sha256"):
+        if fingerprint.get(sha_key):
+            provenance[sha_key] = fingerprint[sha_key]
     provenance_path.write_text(
         json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
