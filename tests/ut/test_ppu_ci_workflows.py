@@ -4900,14 +4900,29 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board, pr_mode, limit in (
-        ("zhenwu_m890", "ZW-M890P", True, 4),
-        ("zhenwu_m890", "ZW-M890P", False, 6),
+        ("zhenwu_m890", "ZW-M890P", True, 6),
+        ("zhenwu_m890", "ZW-M890P", False, 8),
         ("zhenwu_810e", "OAM-810E", True, 4),
         ("zhenwu_810e", "OAM-810E", False, 4),
     ):
         ctx = {"inputs.hardware": hardware, "inputs.pr_mode": pr_mode}
         assert expression(sanity["strategy"]["max-parallel"], ctx) == limit
         selector = worker["with"]["node_selector"].removeprefix("board-type=")
+        assert expression(selector, ctx) == board
+
+    model_sanity = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
+    model_worker = next(
+        step for step in model_sanity["steps"] if step.get("id") == "recipe"
+    )
+    for hardware, board, light_perf, limit in (
+        ("zhenwu_m890", "ZW-M890P", False, 6),
+        ("zhenwu_m890", "ZW-M890P", True, 8),
+        ("zhenwu_810e", "OAM-810E", False, 2),
+        ("zhenwu_810e", "OAM-810E", True, 2),
+    ):
+        ctx = {"inputs.hardware": hardware, "inputs.light_perf": light_perf}
+        assert expression(model_sanity["strategy"]["max-parallel"], ctx) == limit
+        selector = model_worker["with"]["node_selector"].removeprefix("board-type=")
         assert expression(selector, ctx) == board
     assert (
         sanity["strategy"]["matrix"]["model"]
