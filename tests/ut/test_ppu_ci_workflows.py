@@ -3564,28 +3564,59 @@ def test_light_perf_artifact_upload_precedes_failed_verdict():
 
 
 @pytest.mark.parametrize(
-    "symlink, logs_mode",
-    [(None, 0o755), ("vllm", 0o755), ("logs", 0o755), (None, 0o775), (None, 0o777)],
+    "layout, symlink, vllm_mode, logs_mode",
+    [
+        ("shared", None, 0o755, 0o755),
+        ("shared", "vllm", 0o755, 0o755),
+        ("shared", "logs", 0o755, 0o755),
+        ("shared", None, 0o775, 0o755),
+        ("shared", None, 0o777, 0o755),
+        ("shared", None, 0o755, 0o775),
+        ("shared", None, 0o755, 0o777),
+        ("legacy", None, 0o755, 0o755),
+        ("legacy", "vllm", 0o755, 0o755),
+        ("legacy", "logs", 0o755, 0o755),
+        ("legacy", None, 0o775, 0o755),
+        ("legacy", None, 0o777, 0o755),
+        ("legacy", None, 0o755, 0o775),
+        ("legacy", None, 0o755, 0o777),
+        ("aliased-legacy", None, 0o775, 0o755),
+        ("parent-segment", None, 0o755, 0o755),
+    ],
+    ids=lambda value: oct(value) if isinstance(value, int) else None,
 )
-def test_recipe_retention_archive_layout(tmp_path, symlink, logs_mode):
+def test_recipe_retention_archive_layout(
+    tmp_path, layout, symlink, vllm_mode, logs_mode
+):
     from scripts.ci.ppu_recipe_retention import retain
 
     root = tmp_path / "archive"
     root.mkdir(mode=0o700)
     logs = root / "vllm" / "logs"
     logs.mkdir(parents=True)
+    logs.parent.chmod(vllm_mode)
     logs.chmod(logs_mode)
-    legacy = symlink is None and logs_mode == 0o755
-    if legacy:
-        (logs / "vllm-sail").mkdir(mode=0o700)
-    elif symlink:
+    if symlink:
         component = logs.parent if symlink == "vllm" else logs
-        redirected = component.rename(tmp_path / "redirected")
-        component.symlink_to(redirected, target_is_directory=True)
+        redirected = tmp_path / "redirected"
+        redirected.mkdir()
+        # Preserve the resolved legacy suffix when vllm is a symlink.
+        target = component.rename(redirected / component.name)
+        component.symlink_to(target, target_is_directory=True)
+
+    configured_root = root
+    if layout == "legacy":
+        configured_root = logs
+    elif layout == "aliased-legacy":
+        alias = tmp_path / "alias"
+        alias.symlink_to(logs.parent, target_is_directory=True)
+        configured_root = alias / "logs"
+    elif layout == "parent-segment":
+        configured_root = logs.parent / ".."
 
     (tmp_path / "launcher.log").write_text("synthetic log\n")
     env = {
-        "PPU_CI_PRIVATE_RESULTS_ROOT": str(logs if legacy else root),
+        "PPU_CI_PRIVATE_RESULTS_ROOT": str(configured_root),
         "PPU_CI_SOURCE_SHA": "a" * 40,
         "PPU_CI_ARTIFACT_DIR": str(tmp_path),
         "TIER": "fast_sanity",
@@ -3597,15 +3628,22 @@ def test_recipe_retention_archive_layout(tmp_path, symlink, logs_mode):
         "RECIPE_OUTCOME": "failure",
     }
     leaf = logs / "vllm-sail"
-    if legacy:
+    error = None
+    if layout == "parent-segment":
+        error = "expected an absolute retention root"
+    elif symlink or (vllm_mode, logs_mode) != (0o755, 0o755):
+        error = "unexpected retention directory type or mode"
+    if error is None:
+        if layout == "legacy":
+            leaf.mkdir(mode=0o700)
         retain(env)
         destination = leaf / "101-2/fast_sanity/test-model"
         assert (destination / "launcher.log").read_text() == "synthetic log\n"
-        assert not (logs / "vllm").exists()
     else:
-        with pytest.raises(ValueError, match="directory type or mode"):
+        with pytest.raises(ValueError, match=f"^{error}$"):
             retain(env)
         assert not leaf.exists()
+    assert not (logs / "vllm").exists()
 
 
 @pytest.mark.parametrize("tier", ["fast_sanity", "model_sanity"])

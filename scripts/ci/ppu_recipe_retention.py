@@ -109,15 +109,18 @@ def retain(environ) -> None:
         raise ValueError("invalid retention metadata")
 
     root = Path(environ["PPU_CI_PRIVATE_RESULTS_ROOT"])
-    if not root.is_absolute():
+    if not root.is_absolute() or ".." in root.parts:
         raise ValueError("expected an absolute retention root")
     _check_dir_mode(root, 0o700, 0o755)
+    # Check a configured legacy parent before resolve() can hide a symlink.
+    if root.parts[-len(RETENTION_PREFIX) :] == RETENTION_PREFIX:
+        _check_dir_mode(root.parent, 0o700, 0o755)
     root = root.resolve(strict=True)
-    prefix = (
-        ()
-        if root.parts[-len(RETENTION_PREFIX) :] == RETENTION_PREFIX
-        else RETENTION_PREFIX
-    )
+    if root.parts[-len(RETENTION_PREFIX) :] == RETENTION_PREFIX:
+        _check_dir_mode(root.parent, 0o700, 0o755)
+        prefix = ()
+    else:
+        prefix = RETENTION_PREFIX
     archive_base = root.joinpath(*prefix, RETENTION_LEAF)
     for key in ("RUNNER_TEMP", "GITHUB_WORKSPACE"):
         ephemeral = Path(environ[key]).resolve()
