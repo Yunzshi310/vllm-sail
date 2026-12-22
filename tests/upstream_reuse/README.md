@@ -138,15 +138,14 @@ A local run without these checks only diagnoses test behavior.
 The planner balances measured durations independently for each resource shape,
 assigning the longest file to the least loaded shard. CPU shards share one
 runner and default to two. The reusable workflow accepts `ppu_shards` per shape
-and `ppu_parallel` across shapes. PR timing starts when wheels are ready.
-Aim for less than 10 minutes on CPU and 20 minutes overall. The PR gate
-enforces a 30-minute maximum, including transfer and summary. Each PR job
-stores its execution attempt and budget start in `attempt.json` alongside the
-shard reports. On a partial retry, inherited shards keep their original limits.
-When only the summary reruns, the budget still includes the time from the
-latest test attempt's budget start through the last shard completion. It also
-includes queueing, transfer and summary time from the start of the current
-workflow attempt. The wait between those two intervals is excluded.
+and `ppu_parallel` across shapes. Aim for less than 10 minutes of active time on
+CPU and 20 minutes overall. The 30-minute PR budget charges the longest active
+shard time in the latest test attempt plus active transfer and summary time.
+Runner and pod queue waits are tracked separately. Each PR job stores its
+execution attempt and budget start in `attempt.json` alongside the shard
+reports. On a partial retry, inherited shards must still meet their own
+execution limits. A summary-only retry is charged for the latest test attempt's
+active shard time and the new summary run, not the wait between attempts.
 `elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
 `budget_elapsed_s` measures the active PR window.
 

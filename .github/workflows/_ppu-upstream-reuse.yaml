@@ -24,7 +24,7 @@ on:
         type: string
         default: '[]'
       ready_epoch:
-        description: Wall-clock start of the reuse budget, after wheel upload or donor validation
+        description: Wall-clock reference for reuse timing, after wheel upload or donor validation
         type: string
         default: ""
       ppu_shards:
@@ -315,7 +315,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.has_cpu == 'true'
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.pr_mode && 30 || 90 }}
+    timeout-minutes: ${{ inputs.pr_mode && 45 || 90 }}
     container:
       image: ${{ needs.plan.outputs.image }}
     defaults:
@@ -346,9 +346,10 @@ jobs:
               start = Math.max(start, Math.floor(Date.parse(data.run_started_at) / 1000));
               if (!Number.isSafeInteger(start)) throw new Error('Invalid retry start');
             }
-            const deadline = pr ? start + 1800 : 0;
+            const runtime = Math.floor(Date.now() / 1000);
+            const deadline = pr ? runtime + 1800 : 0;
             core.setOutput('start', String(start));
-            core.setOutput('runtime', String(Math.floor(Date.now() / 1000)));
+            core.setOutput('runtime', String(runtime));
             core.setOutput('deadline', String(deadline));
       - *checkout-sail
       - *verify-sail
@@ -437,7 +438,7 @@ jobs:
       max-parallel: ${{ inputs.ppu_parallel }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: sail-cluster
-    timeout-minutes: ${{ inputs.pr_mode && 30 || 120 }}
+    timeout-minutes: ${{ inputs.pr_mode && 105 || 220 }}
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
@@ -473,19 +474,23 @@ jobs:
       - name: Record cluster dispatch
         id: dispatch
         env:
-          DEADLINE: ${{ steps.budget.outputs.deadline }}
+          PR_MODE: ${{ inputs.pr_mode }}
         run: |
           now="$(date +%s)"
-          minutes=100
-          if [[ "$DEADLINE" != 0 ]]; then
-            [[ "$DEADLINE" =~ ^[1-9][0-9]*$ ]] && (( now + 10 < DEADLINE )) || exit 1
-            minutes=$(( (DEADLINE - now + 59) / 60 ))
-            DEADLINE=$((DEADLINE - 10))
+          if [[ "$PR_MODE" == true ]]; then
+            minutes=60
+            exec_minutes=30
+            exec_budget_s=1800
+          else
+            minutes=100
+            exec_minutes=100
+            exec_budget_s=0
           fi
           {
-            echo "test_deadline=$DEADLINE"
             echo "epoch=$now"
             echo "minutes=$minutes"
+            echo "exec_minutes=$exec_minutes"
+            echo "exec_budget_s=$exec_budget_s"
           } >> "$GITHUB_OUTPUT"
 
       - name: Run strict M890 reuse on K8s PPU cluster
@@ -503,7 +508,7 @@ jobs:
           REUSE_DISPATCH_EPOCH: ${{ steps.dispatch.outputs.epoch }}
           REUSE_PLANNED_EPOCH: ${{ needs.plan.outputs.planned }}
           REUSE_RUNNER_EPOCH: ${{ steps.budget.outputs.runtime }}
-          REUSE_DEADLINE: ${{ steps.dispatch.outputs.test_deadline }}
+          REUSE_EXEC_BUDGET_S: ${{ steps.dispatch.outputs.exec_budget_s }}
           PPU_CI_REQUIRE_PR_ARTIFACT: ${{ inputs.pr_mode }}
           PPU_CI_WHEEL_SOURCE_SHA: ${{ inputs.wheel_source_sha || inputs.pr_head_sha || github.sha }}
           PPU_CI_EXPECTED_VLLM_COMMIT: ${{ steps.upstream.outputs.ref }}
@@ -514,6 +519,7 @@ jobs:
           node_selector: board-type=ZW-M890P
           image: ${{ needs.plan.outputs.image }}
           timeout_minutes: ${{ steps.dispatch.outputs.minutes }}
+          execution_timeout_minutes: ${{ steps.dispatch.outputs.exec_minutes }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}
           default_nas_mounts: none
@@ -522,6 +528,7 @@ jobs:
             shm_size: 8Gi
           command: |
             export REUSE_RUNTIME_EPOCH="$(date +%s)"
+            export REUSE_DEADLINE="$(( ${REUSE_EXEC_BUDGET_S:-0} > 10 ? REUSE_RUNTIME_EPOCH + REUSE_EXEC_BUDGET_S - 10 : 0 ))"
             export REUSE_PLAN="/wheels/plan.json"
             bash "${SOURCE_DIR}/${SAIL_K8S_TRUSTED_REL}/scripts/ci/ppu_k8s_pod_entrypoint.sh" upstream-reuse
 
@@ -830,7 +837,7 @@ jobs:
     needs: [plan, cpu, upstream-reuse]
     if: always()
     runs-on: sail-cluster
-    timeout-minutes: 5
+    timeout-minutes: 15
     container:
       image: ghcr.io/actions/actions-runner:latest
     defaults:
@@ -858,12 +865,14 @@ jobs:
           TRUSTED: ${{ steps.runtime.outputs.trusted }}
           READY: ${{ inputs.ready_epoch }}
           ATTEMPT_START: ${{ steps.budget.outputs.start }}
+          SUMMARY_STARTED: ${{ steps.budget.outputs.runtime }}
           BUDGET: ${{ inputs.pr_mode && '1800' || '0' }}
         run: |
           python3 -I "$TRUSTED/scripts/ci/ppu_upstream_reuse.py" summarize \
             --plan "$PLAN" --results "$RESULTS" --ready-epoch "${READY:-0}" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" --attempt-start "$ATTEMPT_START" \
-            --budget "$BUDGET" --output "$RUNNER_TEMP/reuse-summary.json"
+            --summary-started "$SUMMARY_STARTED" --budget "$BUDGET" \
+            --output "$RUNNER_TEMP/reuse-summary.json"
 
       - name: Upload upstream reuse summary
         if: always() && needs.plan.outputs.legacy != 'true'

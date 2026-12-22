@@ -268,7 +268,7 @@ jobs:
     container:
       image: ghcr.io/actions/actions-runner:latest
     # PR Nightly also schedules a checkpoint probe before the Recipe worker.
-    timeout-minutes: ${{ inputs.selected_matrix != '' && 370 || 350 }}
+    timeout-minutes: ${{ (inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e')) && (inputs.selected_matrix != '' && 450 || 430) || (inputs.selected_matrix != '' && 370 || 350) }}
     strategy:
       fail-fast: false
       max-parallel: ${{ inputs.hardware == 'zhenwu_810e' && 2 || (inputs.light_perf && 8 || 6) }}
@@ -500,7 +500,7 @@ jobs:
           nproc_per_node: ${{ matrix.model.ppu_count }}
           node_selector: board-type=${{ inputs.hardware == 'zhenwu_810e' && 'OAM-810E' || 'ZW-M890P' }}
           image: ${{ steps.runtime-image.outputs.image }}
-          timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 120 || 210 }}
+          timeout_minutes: 210
           execution_timeout_minutes: ${{ inputs.hardware == 'zhenwu_810e' && (matrix.model.key == 'minimax-m3-810e' || matrix.model.key == 'minimax-m3.1-flash-810e') && 210 || 120 }}
           source_dir: /workspace/staged
           log_dir: ${{ steps.runtime.outputs.log_dir }}

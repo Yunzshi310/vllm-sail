@@ -2754,16 +2754,35 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
-def test_pr_nightly_allows_time_for_the_mount_probe():
+@pytest.mark.parametrize(
+    "hardware,model,execution,scheduled_budget,pr_budget",
+    [
+        ("zhenwu_m890", "minimax-m3", 120, 350, 370),
+        ("zhenwu_810e", "qwen3.8-27b-810e", 120, 350, 370),
+        ("zhenwu_810e", "minimax-m3-810e", 210, 430, 450),
+        ("zhenwu_810e", "minimax-m3.1-flash-810e", 210, 430, 450),
+    ],
+)
+def test_pr_nightly_allows_time_for_the_mount_probe(
+    hardware, model, execution, scheduled_budget, pr_budget
+):
     job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
-    probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
-    scheduled_budget = expression(
-        job["timeout-minutes"], {"inputs.selected_matrix": ""}
+    probe = find_step(job["steps"], id="mount-probe")["with"]
+    recipe = find_step(job["steps"], id="recipe")["with"]
+    ctx = {"inputs.hardware": hardware, "matrix.model.key": model}
+    assert recipe["timeout_minutes"] == 210
+    assert expression(recipe["execution_timeout_minutes"], ctx) == execution
+    assert (
+        expression(job["timeout-minutes"], {**ctx, "inputs.selected_matrix": ""})
+        == scheduled_budget
     )
-    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
-    assert scheduled_budget == 350
-    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
-    assert "execution_timeout_minutes" not in probe["with"]
+    assert (
+        expression(job["timeout-minutes"], {**ctx, "inputs.selected_matrix": "matrix"})
+        == pr_budget
+    )
+    assert recipe["timeout_minutes"] + execution < scheduled_budget
+    assert pr_budget >= scheduled_budget + probe["timeout_minutes"]
+    assert "execution_timeout_minutes" not in probe
 
 
 @pytest.mark.parametrize(
@@ -4415,6 +4434,7 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
             "budget_start": 3700,
         }
     summary = jobs["summarize"]["steps"]
+    assert jobs["summarize"]["timeout-minutes"] == 15
     assert all(step.get("id") != "execution" for step in summary)
     budget = find_step(summary, id="budget")
     assert budget == find_step(jobs["cpu"]["steps"], id="budget")
@@ -4422,8 +4442,10 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
     assert summary.index(budget) < summary.index(check)
     assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
     assert check["env"]["ATTEMPT_START"] == "${{ steps.budget.outputs.start }}"
+    assert check["env"]["SUMMARY_STARTED"] == "${{ steps.budget.outputs.runtime }}"
     assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
     assert '--attempt-start "$ATTEMPT_START"' in check["run"]
+    assert '--summary-started "$SUMMARY_STARTED"' in check["run"]
 
 
 def test_reuse_checks_planned_job_results():
@@ -4823,9 +4845,9 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         cuda=types.SimpleNamespace(
             is_available=lambda: values["available"],
             device_count=lambda: values["count"],
-            get_device_name=lambda i: "other"
-            if i == values.get("bad_index")
-            else values["name"],
+            get_device_name=lambda i: (
+                "other" if i == values.get("bad_index") else values["name"]
+            ),
             get_device_capability=lambda _: values["capability"],
         ),
     )
@@ -5220,10 +5242,11 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
     assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
     assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
-    assert sanity["timeout-minutes"] == 120
+    assert sanity["timeout-minutes"] == 150
+    assert worker["with"]["timeout_minutes"] == 90
+    assert worker["with"]["execution_timeout_minutes"] == 45
     assert (
-        int(worker["with"]["timeout_minutes"])
-        + int(worker["with"]["execution_timeout_minutes"])
+        worker["with"]["timeout_minutes"] + worker["with"]["execution_timeout_minutes"]
         < sanity["timeout-minutes"]
     )
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
@@ -7472,28 +7495,55 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
 
 
 @pytest.mark.parametrize(
-    "left,minutes", [(None, 100), (120, 2), (1800, 30), (10, None), (-1, None)]
+    "pr_mode,minutes,exec_minutes,exec_budget_s,job_timeout",
+    [(True, 60, 30, 1800, 105), (False, 100, 100, 0, 220)],
 )
-def test_reuse_cluster_submission_uses_remaining_budget(tmp_path, left, minutes):
-    import time
-
+def test_reuse_cluster_submission_separates_queue_and_execution_budgets(
+    tmp_path, pr_mode, minutes, exec_minutes, exec_budget_s, job_timeout
+):
     job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
+    ctx = {"inputs.pr_mode": pr_mode}
+    assert expression(job["timeout-minutes"], ctx) == job_timeout
     step = find_step(job["steps"], id="dispatch")
     output = tmp_path / "time"
-    env = dict(
-        os.environ, DEADLINE="0" if left is None else str(int(time.time()) + left)
+    assert step["env"] == {"PR_MODE": "${{ inputs.pr_mode }}"}
+    run_shell(
+        "date() { echo 1000; }\n" + step["run"],
+        env=dict(os.environ, PR_MODE=str(pr_mode).lower()),
+        output=output,
+        strict=True,
+        check=True,
     )
-    result = run_shell(step["run"], env=env, output=output, strict=True)
-    if minutes is None:
-        assert result.returncode != 0
-    else:
-        assert result.returncode == 0
-        assert int(read_github_file(output)["minutes"]) == minutes
-        expected = int(env["DEADLINE"]) - 10 if left else 0
-        assert int(read_github_file(output)["test_deadline"]) == expected
-        assert find_step(job["steps"], id="cluster")["env"]["REUSE_DEADLINE"] == (
-            "${{ steps.dispatch.outputs.test_deadline }}"
-        )
+    outputs = read_github_file(output)
+    assert outputs == dict(
+        epoch="1000",
+        minutes=str(minutes),
+        exec_minutes=str(exec_minutes),
+        exec_budget_s=str(exec_budget_s),
+    )
+    cluster = find_step(job["steps"], id="cluster")
+    assert cluster["with"]["execution_timeout_minutes"] == (
+        "${{ steps.dispatch.outputs.exec_minutes }}"
+    )
+    assert cluster["env"]["REUSE_EXEC_BUDGET_S"] == (
+        "${{ steps.dispatch.outputs.exec_budget_s }}"
+    )
+    assert "REUSE_DEADLINE" not in cluster["env"]
+    fake_ci_checkout(
+        tmp_path / "trusted", {"ppu_k8s_pod_entrypoint.sh": 'echo "$REUSE_DEADLINE"\n'}
+    )
+    result = run_shell(
+        "date() { echo 4000; }\n" + cluster["with"]["command"],
+        env=dict(
+            os.environ,
+            REUSE_EXEC_BUDGET_S=outputs["exec_budget_s"],
+            SOURCE_DIR=str(tmp_path),
+            SAIL_K8S_TRUSTED_REL="trusted",
+        ),
+        strict=True,
+        check=True,
+    )
+    assert result.stdout.strip() == ("5790" if pr_mode else "0")
 
 
 def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
@@ -7529,7 +7579,15 @@ def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
     tmp_path, deadline, expected
 ):
     job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["cpu"]
+    timeout = job["timeout-minutes"]
+    for pr_mode, minutes in ((True, 45), (False, 90)):
+        assert expression(timeout, {"inputs.pr_mode": pr_mode}) == minutes
+    budget = find_step(job["steps"], id="budget")["with"]["script"]
+    assert "const runtime = Math.floor(Date.now() / 1000);" in budget
+    assert "const deadline = pr ? runtime + 1800 : 0;" in budget
     step = find_step(job["steps"], name="Run CPU shards with no visible accelerators")
+    assert step["env"]["REUSE_DEADLINE"] == "${{ steps.budget.outputs.deadline }}"
+    assert step["env"]["REUSE_RUNTIME_EPOCH"] == "${{ steps.budget.outputs.runtime }}"
     fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": "echo start\n"})
     result = run_shell(
         'date() { echo 1000; }\ntimeout() { echo "$1 $2 $REUSE_DEADLINE"; }\n'
