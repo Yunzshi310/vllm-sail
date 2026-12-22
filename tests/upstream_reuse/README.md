@@ -141,11 +141,13 @@ runner and default to two. The reusable workflow accepts `ppu_shards` per shape
 and `ppu_parallel` across shapes. Aim for less than 10 minutes of active time on
 CPU and 20 minutes overall. The 30-minute PR budget charges the longest active
 shard time in the latest test attempt plus active transfer and summary time.
-Runner and pod queue waits are tracked separately. Each PR job stores its
-execution attempt and budget start in `attempt.json` alongside the shard
-reports. On a partial retry, inherited shards must still meet their own
-execution limits. A summary-only retry is charged for the latest test attempt's
-active shard time and the new summary run, not the wait between attempts.
+Runner queue waits are tracked separately, and `cluster-queue.txt` deducts
+only K8s scheduling wait, so PPU workspace staging counts as active time.
+Each PR job stores its execution attempt and budget start in `attempt.json`
+alongside the shard reports. On a partial retry, inherited shards must still
+meet their own execution limits. A summary-only retry is charged for the latest
+test attempt's active shard time and the new summary run, not the wait between
+attempts.
 `elapsed_s` and `wheel_to_tests_s` always measure from wheel readiness.
 `budget_elapsed_s` measures the active PR window.
 

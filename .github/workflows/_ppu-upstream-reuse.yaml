@@ -542,6 +542,7 @@ jobs:
           WORKER_OUTCOME: ${{ steps.cluster.outcome }}
           ARTIFACT_MODE: upstream-reuse
           OCCUPIED_HOURS: ${{ steps.cluster.outputs.occupied_ppu_card_hours }}
+          CLUSTER_QUEUE_SECONDS: ${{ steps.cluster.outputs.queue_duration_seconds }}
         run: |
           python3 -I - <<'PY'
           import base64
@@ -810,6 +811,11 @@ jobs:
               hours = os.environ.get("OCCUPIED_HOURS", "")
               if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", hours):
                   _safe_write_bytes(stage_path / "reuse" / "cluster-hours.txt", hours.encode())
+              queue_seconds = os.environ.get("CLUSTER_QUEUE_SECONDS", "")
+              if re.fullmatch(r"[0-9]+", queue_seconds):
+                  _safe_write_bytes(stage_path / "reuse" / "cluster-queue.txt", queue_seconds.encode())
+              elif WORKER_OUTCOME == "success":
+                  raise SystemExit("Missing or invalid cluster queue_duration_seconds for successful worker")
 
               for item in stage_path.iterdir():
                   shutil.move(str(item), str(art_path / item.name))

@@ -6436,7 +6436,13 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     ) -> tuple[bytes, list[str]]:
         return encode_artifact_bundle(files, nonce, symlink_member=symlink_member)
 
-    def _run_case(case_name: str, monitor_lines: list[str], outcome: str = "success"):
+    def _run_case(
+        case_name: str,
+        monitor_lines: list[str],
+        outcome: str = "success",
+        *,
+        cluster_queue_seconds: str = "0",
+    ):
         case_dir = tmp_path / case_name
         art_dir = case_dir / "artifacts"
         log_dir = case_dir / "logs"
@@ -6453,6 +6459,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
                 "JOB_NAME": "job-1",
                 "PPU_CI_ARTIFACT_DIR": str(art_dir),
                 "WORKER_OUTCOME": outcome,
+                "CLUSTER_QUEUE_SECONDS": cluster_queue_seconds,
             },
         )
         return res, art_dir
@@ -6468,6 +6475,22 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
     if bisect:
         assert list(art_ok.iterdir()) == [art_ok / "bisect-result.json"]
+    if job_id == "upstream-reuse":
+        queue_file = art_ok / "reuse" / "cluster-queue.txt"
+        assert queue_file.read_bytes() == b"0"
+        assert stat.S_IMODE(queue_file.stat().st_mode) == 0o600
+        for invalid in ("", "-1", "1.5"):
+            res, art = _run_case(
+                "bad_queue_" + invalid, valid_lines, cluster_queue_seconds=invalid
+            )
+            assert res.returncode != 0
+            assert "Missing or invalid cluster queue_duration_seconds" in res.stderr
+            assert not any(art.iterdir())
+        res, art = _run_case(
+            "worker_failed", valid_lines, "failure", cluster_queue_seconds=""
+        )
+        assert res.returncode == 0, res.stderr
+        assert not (art / "reuse" / "cluster-queue.txt").exists()
 
     # 2. Missing bundle fails closed on success, allowed on worker failure.
     res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")
@@ -7529,6 +7552,10 @@ def test_reuse_cluster_submission_separates_queue_and_execution_budgets(
         "${{ steps.dispatch.outputs.exec_budget_s }}"
     )
     assert "REUSE_DEADLINE" not in cluster["env"]
+    collect = find_step(job["steps"], name="Collect and validate K8s pod artifacts")
+    assert collect["env"]["CLUSTER_QUEUE_SECONDS"] == (
+        "${{ steps.cluster.outputs.queue_duration_seconds }}"
+    )
     fake_ci_checkout(
         tmp_path / "trusted", {"ppu_k8s_pod_entrypoint.sh": 'echo "$REUSE_DEADLINE"\n'}
     )
