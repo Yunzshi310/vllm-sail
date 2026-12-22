@@ -3231,11 +3231,12 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
             },
         )
         paths = []
-        for number, jobs in enumerate(snapshots, 1):
+        for number, jobs in enumerate(snapshots if len(snapshots) > 1 else (), 1):
             path = f"/actions/runs/900/attempts/{number}/jobs"
             paths.append(ROOT + path)
             if isinstance(jobs, Exception):
                 gh.add("GET", ROOT + path, jobs, params={"per_page": 100, "page": 1})
+                break
             else:
                 # Even carried-over executions get new IDs and attempt numbers.
                 gh.page(
@@ -3259,7 +3260,7 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
                 match={"cancelled": "Cancelled", "failure": "Failed"}[outcome],
             ):
                 control.report()
-        assert [path for _, path, *_ in gh.calls[: len(paths)]] == paths
+        assert [path for _, path, *_ in gh.calls if path.endswith("/jobs")] == paths
         return reply(gh)
 
     minimax = job("minimax-m3", 1, "success")
@@ -3269,15 +3270,25 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     setup_failed = job("deepseek-v4-flash", 2, "failure")
     flash = job("glm-5.3-flash", 1, "success")
 
-    # Case A: Re-run failed jobs succeeded for both cases (2/2 passed).
-    body = report(
-        "minimax-m3,glm-5.3", "success", [minimax, glm_failed], [minimax, glm_passed]
+    # Attempt 1 reads its summary without querying the jobs API.
+    assert "- GSM8K: 91.00% (1319 samples)" in report(
+        "minimax-m3", "success", [minimax]
     )
-    assert (
-        f"PR Nightly `minimax-m3,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)" in body
-    )
-    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
-    assert "| `glm-5.3` | recipe | pass | 93.00% (1319) | pass | — |" in body
+
+    # Case A: An unchanged job (even with a null conclusion) proves reuse.
+    for carried in (minimax, {**minimax, "conclusion": None}):
+        body = report(
+            "minimax-m3,glm-5.3",
+            "success",
+            [carried, glm_failed],
+            [carried, glm_passed],
+        )
+        assert (
+            f"PR Nightly `minimax-m3,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)"
+            in body
+        )
+        assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
+        assert "| `glm-5.3` | recipe | pass | 93.00% (1319) | pass | — |" in body
 
     # Case B: deepseek-v4-flash was rerun in attempt 2 and cancelled before
     # uploading attempt-2 summary; must NOT fall back to attempt-1 failure summary.
@@ -3321,14 +3332,46 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
     )
     assert "| `glm-5.3-flash` | recipe | pass | 95.00% (1319) | pass | — |" in body
 
-    # Case E: A broken later snapshot must not leak earlier-attempt results.
-    for jobs in (http_error(503), [minimax, minimax], [minimax, None]):
-        body = report(
-            "minimax-m3,deepseek-v4-flash", "failure", [minimax, deepseek_failed], jobs
-        )
+    # Case E: Malformed metadata invalidates the whole scan, even after a valid job.
+    first = [minimax, deepseek_failed]
+    for jobs in (
+        *(
+            [minimax, {**setup_failed, field: value}]
+            for field, value in (
+                ("conclusion", {"value": "failure"}),
+                ("conclusion", ["failure"]),
+                ("conclusion", 42),
+                ("started_at", 123),
+                ("completed_at", 123),
+            )
+        ),
+        [minimax, minimax],
+        [minimax, None],
+    ):
+        body = report("minimax-m3,deepseek-v4-flash", "success", first, jobs)
         assert "(0/2 passed)" in body
         assert "| `minimax-m3` | recipe | unavailable | — | — | — |" in body
         assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body
+        body = report("minimax-m3", "success", first, jobs)
+        assert "**Passed**" in body and "GSM8K:" not in body
+
+    # Case F: API failures or a missing latest job cannot prove a historical pass.
+    first = [minimax, glm_failed]
+    for snapshots in (
+        (http_error(503), [job("minimax-m3", 2, "success"), glm_passed]),
+        (first, http_error(503)),
+        (first, [glm_passed]),
+    ):
+        body = report("minimax-m3,glm-5.3", "success", *snapshots)
+        assert "**Passed** (1/2 passed)" in body
+        assert "| `minimax-m3` | recipe | unavailable | — | — | — |" in body
+        assert "| `glm-5.3` | recipe | pass | 93.00% (1319) | pass | — |" in body
+        body = report("minimax-m3", "success", *snapshots)
+        assert "**Passed**" in body and "GSM8K:" not in body
+
+    # A successful empty snapshot does not authorize even a current summary.
+    body = report("glm-5.3", "success", first, [])
+    assert "**Passed**" in body and "GSM8K:" not in body
 
     # Missing timestamps cannot prove reuse, and absent jobs do not count.
     incomplete = {key: deepseek_failed[key] for key in ("name", "conclusion")}
