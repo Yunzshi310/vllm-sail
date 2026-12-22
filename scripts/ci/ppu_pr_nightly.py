@@ -45,6 +45,7 @@ REASONS = {
     "golden_identity_mismatch",
     "gsm8k_gate_failed",
     "mla_metadata_shape_mismatch",
+    "private_retention_failed",
     "runtime_setup_failed",
     "server_not_ready",
     "unknown",
@@ -333,35 +334,45 @@ class NightlyController(Controller):
         run_id = self.env.get("GITHUB_RUN_ID", "")
         if not run_id:
             return {}
-        jobs = best_effort(
-            lambda: list(
-                self.pages(f"/actions/runs/{run_id}/jobs", "jobs", filter="latest")
-            )
-        )
-        if not jobs:
-            return {}
-        mapping = {}
-        for job in jobs:
-            if not isinstance(job, dict):
-                continue
-            name = job.get("name")
-            attempt = job.get("run_attempt")
-            if (
-                not isinstance(name, str)
-                or type(attempt) is not int
-                or not 1 <= attempt <= current_attempt
-            ):
-                continue
-            leaf = name.rsplit("/", 1)[-1].strip()
-            if leaf.startswith("Model sanity & micro-E2E "):
-                case = leaf.removeprefix("Model sanity & micro-E2E ").strip()
-            else:
-                continue
-            if valid_case(case):
-                prev = mapping.get(case)
-                if prev is None or attempt >= prev[0]:
-                    mapping[case] = (attempt, job.get("conclusion"))
-        return mapping
+
+        def scan():
+            executions, mapping = {}, {}
+            prefix = "Model sanity & micro-E2E "
+            for number in range(1, current_attempt + 1):
+                seen = set()
+                for job in self.pages(
+                    f"/actions/runs/{run_id}/attempts/{number}/jobs", "jobs"
+                ):
+                    if not isinstance(job, dict) or not isinstance(
+                        job.get("name"), str
+                    ):
+                        raise TypeError("Expected a named job object")
+                    leaf = job["name"].rsplit("/", 1)[-1].strip()
+                    case = leaf.removeprefix(prefix).strip()
+                    if not leaf.startswith(prefix) or not valid_case(case):
+                        continue
+                    if case in seen:
+                        raise ValueError("Ambiguous job name")
+                    seen.add(case)
+                    started_at = job.get("started_at")
+                    completed_at = job.get("completed_at")
+                    conclusion = job.get("conclusion")
+                    timestamps = (started_at, completed_at)
+                    # Partial reruns can give reused jobs new IDs and attempt numbers.
+                    if (
+                        isinstance(started_at, str)
+                        and started_at
+                        and isinstance(completed_at, str)
+                        and completed_at
+                        and executions.get(case) == (timestamps, conclusion)
+                    ):
+                        continue
+                    executions[case] = (timestamps, conclusion)
+                    mapping[case] = (number, conclusion)
+            # Only include cases observed in the last snapshot.
+            return {case: mapping[case] for case in seen}
+
+        return best_effort(scan) or {}
 
     def _resolve_case_summary(self, case, recipe_result, current_attempt, latest_jobs):
         job_info = latest_jobs.get(case)

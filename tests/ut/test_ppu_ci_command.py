@@ -3049,6 +3049,7 @@ def test_nightly_executor_binds_writer_comment_to_current_pr_head(
         ("success", "not_applicable"),
         ("failure", "server_startup_failed"),
         ("failure", "gsm8k_gate_failed"),
+        ("failure", "private_retention_failed"),
         ("failure", "CREDENTIALS_AND_PRIVATE_DATA"),
         ("skipped", "not_applicable"),
     ],
@@ -3102,8 +3103,12 @@ def test_nightly_report_keeps_case_verdict_separate_and_redacts_summary(
         if case_result == "skipped"
         else SHA in reply(gh)
     )
-    if reason in ("server_startup_failed", "gsm8k_gate_failed"):
-        assert reason in reply(gh)
+    if reason in (
+        "server_startup_failed",
+        "gsm8k_gate_failed",
+        "private_retention_failed",
+    ):
+        assert f"- Failure reason: `{reason}`" in reply(gh)
     assert states(gh) == []
 
 
@@ -3176,88 +3181,98 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 ):
     from scripts.ci.ppu_pr_nightly import NightlyController
 
-    # Attempt 1: minimax-m3 passed, recipe glm-5.3 failed,
-    # recipe deepseek-v4-flash failed.
-    for dirname, payload in (
-        (
-            "ppu-recipe-model_sanity-minimax-m3-900-1",
-            {
-                "status": "pass",
-                "failure_reason": "not_applicable",
-                "gsm8k": {"score": 0.91, "evaluated_samples": 1319},
-                "micro_e2e": "pass",
-            },
-        ),
-        (
-            "ppu-recipe-model_sanity-glm-5.3-900-1",
-            {
-                "status": "fail",
-                "failure_reason": "server_startup_failed",
-                "gsm8k": {"score": None, "evaluated_samples": None},
-            },
-        ),
-        (
-            "ppu-recipe-model_sanity-glm-5.3-900-2",
-            {
-                "status": "pass",
-                "failure_reason": "not_applicable",
-                "gsm8k": {"score": 0.93, "evaluated_samples": 1319},
-                "micro_e2e": "pass",
-            },
-        ),
-        (
-            "ppu-recipe-model_sanity-deepseek-v4-flash-900-1",
-            {
-                "status": "fail",
-                "failure_reason": "gsm8k_gate_failed",
-                "gsm8k": {"score": 0.50, "evaluated_samples": 1319},
-            },
-        ),
+    for case, attempt, status, reason, score, micro in (
+        ("minimax-m3", 1, "pass", "not_applicable", 0.91, "pass"),
+        ("glm-5.3", 1, "fail", "server_startup_failed", None, None),
+        ("glm-5.3", 2, "pass", "not_applicable", 0.93, "pass"),
+        ("deepseek-v4-flash", 1, "fail", "gsm8k_gate_failed", 0.50, None),
+        ("glm-5.3-flash", 1, "pass", "not_applicable", 0.94, "pass"),
+        ("glm-5.3-flash", 3, "pass", "not_applicable", 0.95, "pass"),
+        ("qwen3.8-flash-next", 1, "fail", "server_startup_failed", None, None),
+        ("qwen3.8-flash-next", 2, "fail", "private_retention_failed", 0.96, "pass"),
     ):
-        d = tmp_path / dirname
-        d.mkdir()
-        (d / "summary.json").write_text(json.dumps(payload))
+        artifact = tmp_path / f"ppu-recipe-model_sanity-{case}-900-{attempt}"
+        artifact.mkdir()
+        (artifact / "summary.json").write_text(
+            json.dumps(
+                {
+                    "status": status,
+                    "failure_reason": reason,
+                    "gsm8k": {"score": score, "evaluated_samples": 1319},
+                    "micro_e2e": micro,
+                }
+            )
+        )
+
+    def job(case, attempt, conclusion):
+        return {
+            "name": f"PR Nightly Recipe / Model sanity & micro-E2E {case}",
+            "started_at": f"2026-01-01T0{attempt}:00:00Z",
+            "completed_at": f"2026-01-01T0{attempt}:10:00Z",
+            "conclusion": conclusion,
+        }
+
+    def report(case_spec, outcome, *snapshots):
+        current, gh, _ = make_controller(
+            {"inputs": {**INPUTS, "case_id": case_spec}},
+            {
+                "NEEDS": json.dumps(
+                    {
+                        "select": {
+                            "result": "success",
+                            "outputs": {"recipe_models": case_spec},
+                        },
+                        "build": {"result": "success"},
+                        "recipe": {"result": outcome},
+                    }
+                ),
+                "SUMMARY_DIR": str(tmp_path),
+                "GITHUB_RUN_ATTEMPT": str(len(snapshots)),
+            },
+        )
+        paths = []
+        for number, jobs in enumerate(snapshots, 1):
+            path = f"/actions/runs/900/attempts/{number}/jobs"
+            paths.append(ROOT + path)
+            if isinstance(jobs, Exception):
+                gh.add("GET", ROOT + path, jobs, params={"per_page": 100, "page": 1})
+            else:
+                # Even carried-over executions get new IDs and attempt numbers.
+                gh.page(
+                    path,
+                    [
+                        {**row, "id": 100 * number + i, "run_attempt": number}
+                        if isinstance(row, dict)
+                        else row
+                        for i, row in enumerate(jobs)
+                    ],
+                    "jobs",
+                )
+        gh.page(COMMENTS, [])
+        gh.add("POST", ROOT + COMMENTS, {})
+        control = NightlyController(gh, current.event, current.env)
+        if outcome == "success":
+            control.report()
+        else:
+            with pytest.raises(
+                module().Rejected,
+                match={"cancelled": "Cancelled", "failure": "Failed"}[outcome],
+            ):
+                control.report()
+        assert [path for _, path, *_ in gh.calls[: len(paths)]] == paths
+        return reply(gh)
+
+    minimax = job("minimax-m3", 1, "success")
+    glm_failed = job("glm-5.3", 1, "failure")
+    glm_passed = job("glm-5.3", 2, "success")
+    deepseek_failed = job("deepseek-v4-flash", 1, "failure")
+    setup_failed = job("deepseek-v4-flash", 2, "failure")
+    flash = job("glm-5.3-flash", 1, "success")
 
     # Case A: Re-run failed jobs succeeded for both cases (2/2 passed).
-    current, gh, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "minimax-m3,glm-5.3"}},
-        {
-            "NEEDS": json.dumps(
-                {
-                    "select": {
-                        "result": "success",
-                        "outputs": {
-                            "recipe_models": "minimax-m3,glm-5.3",
-                        },
-                    },
-                    "build": {"result": "success"},
-                    "recipe": {"result": "success"},
-                }
-            ),
-            "SUMMARY_DIR": str(tmp_path),
-        },
+    body = report(
+        "minimax-m3,glm-5.3", "success", [minimax, glm_failed], [minimax, glm_passed]
     )
-    gh.page(
-        "/actions/runs/900/jobs",
-        [
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
-                "run_attempt": 1,
-                "conclusion": "success",
-            },
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E glm-5.3",
-                "run_attempt": 2,
-                "conclusion": "success",
-            },
-        ],
-        "jobs",
-        filter="latest",
-    )
-    gh.page(COMMENTS, [])
-    gh.add("POST", ROOT + COMMENTS, {})
-    NightlyController(gh, current.event, current.env).report()
-    body = reply(gh)
     assert (
         f"PR Nightly `minimax-m3,glm-5.3` at `{SHA}` — **Passed** (2/2 passed)" in body
     )
@@ -3266,112 +3281,62 @@ def test_nightly_report_partial_rerun_uses_exact_job_attempts_and_avoids_stale_f
 
     # Case B: deepseek-v4-flash was rerun in attempt 2 and cancelled before
     # uploading attempt-2 summary; must NOT fall back to attempt-1 failure summary.
-    current2, gh2, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "minimax-m3,deepseek-v4-flash"}},
-        {
-            "NEEDS": json.dumps(
-                {
-                    "select": {
-                        "result": "success",
-                        "outputs": {
-                            "recipe_models": "minimax-m3,deepseek-v4-flash",
-                        },
-                    },
-                    "build": {"result": "success"},
-                    "recipe": {"result": "cancelled"},
-                }
-            ),
-            "SUMMARY_DIR": str(tmp_path),
-        },
+    body = report(
+        "minimax-m3,deepseek-v4-flash",
+        "cancelled",
+        [minimax, deepseek_failed],
+        [minimax, job("deepseek-v4-flash", 2, "cancelled")],
     )
-    gh2.page(
-        "/actions/runs/900/jobs",
-        [
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E minimax-m3",
-                "run_attempt": 1,
-                "conclusion": "success",
-            },
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E deepseek-v4-flash",
-                "run_attempt": 2,
-                "conclusion": "cancelled",
-            },
-        ],
-        "jobs",
-        filter="latest",
-    )
-    gh2.page(COMMENTS, [])
-    gh2.add("POST", ROOT + COMMENTS, {})
-    with pytest.raises(module().Rejected, match="Cancelled"):
-        NightlyController(gh2, current2.event, current2.env).report()
-    body2 = reply(gh2)
-    assert "(1/2 passed)" in body2
-    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body2
-    assert "| `deepseek-v4-flash` | recipe | cancelled | — | — | — |" in body2
-    assert "gsm8k_gate_failed" not in body2
-    assert "50.00%" not in body2
+    assert "(1/2 passed)" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
+    assert "| `deepseek-v4-flash` | recipe | cancelled | — | — | — |" in body
 
     # Case C: Same lane partial rerun where one case passed on attempt 1 and a
     # sibling case failed on attempt 2 without an attempt-2 summary.
-    for dirname, payload in (
-        (
-            "ppu-recipe-model_sanity-glm-5.3-flash-900-1",
-            {
-                "status": "pass",
-                "failure_reason": "not_applicable",
-                "gsm8k": {"score": 0.94, "evaluated_samples": 1319},
-                "micro_e2e": "pass",
-            },
-        ),
-    ):
-        d = tmp_path / dirname
-        d.mkdir()
-        (d / "summary.json").write_text(json.dumps(payload))
-    current3, gh3, _ = make_controller(
-        {"inputs": {**INPUTS, "case_id": "glm-5.3-flash,deepseek-v4-flash"}},
-        {
-            "NEEDS": json.dumps(
-                {
-                    "select": {
-                        "result": "success",
-                        "outputs": {
-                            "recipe_models": "glm-5.3-flash,deepseek-v4-flash",
-                        },
-                    },
-                    "build": {"result": "success"},
-                    "recipe": {"result": "failure"},
-                }
-            ),
-            "SUMMARY_DIR": str(tmp_path),
-        },
+    body = report(
+        "glm-5.3-flash,deepseek-v4-flash",
+        "failure",
+        [flash, deepseek_failed],
+        [flash, setup_failed],
     )
-    gh3.page(
-        "/actions/runs/900/jobs",
-        [
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E glm-5.3-flash",
-                "run_attempt": 1,
-                "conclusion": "success",
-            },
-            {
-                "name": "PR Nightly Recipe / Model sanity & micro-E2E deepseek-v4-flash",
-                "run_attempt": 2,
-                "conclusion": "failure",
-            },
-        ],
-        "jobs",
-        filter="latest",
+    assert "(1/2 passed)" in body
+    assert "| `glm-5.3-flash` | recipe | pass | 94.00% (1319) | pass | — |" in body
+    assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body
+
+    # Case D: Attempt 3 reuses the original pass and two different attempt-2 failures.
+    retention_failed = job("qwen3.8-flash-next", 2, "failure")
+    body = report(
+        "minimax-m3,deepseek-v4-flash,qwen3.8-flash-next,glm-5.3-flash",
+        "failure",
+        [minimax, deepseek_failed, job("qwen3.8-flash-next", 1, "failure"), flash],
+        [minimax, setup_failed, retention_failed, flash],
+        [minimax, setup_failed, retention_failed, job("glm-5.3-flash", 3, "success")],
     )
-    gh3.page(COMMENTS, [])
-    gh3.add("POST", ROOT + COMMENTS, {})
-    with pytest.raises(module().Rejected, match="Failed"):
-        NightlyController(gh3, current3.event, current3.env).report()
-    body3 = reply(gh3)
-    assert "(1/2 passed)" in body3
-    assert "| `glm-5.3-flash` | recipe | pass | 94.00% (1319) | pass | — |" in body3
-    assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body3
-    assert "50.00%" not in body3
+    assert "(2/4 passed)" in body
+    assert "| `minimax-m3` | recipe | pass | 91.00% (1319) | pass | — |" in body
+    assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body
+    assert (
+        "| `qwen3.8-flash-next` | recipe | fail | 96.00% (1319) | pass | "
+        "`private_retention_failed` |" in body
+    )
+    assert "| `glm-5.3-flash` | recipe | pass | 95.00% (1319) | pass | — |" in body
+
+    # Case E: A broken later snapshot must not leak earlier-attempt results.
+    for jobs in (http_error(503), [minimax, minimax], [minimax, None]):
+        body = report(
+            "minimax-m3,deepseek-v4-flash", "failure", [minimax, deepseek_failed], jobs
+        )
+        assert "(0/2 passed)" in body
+        assert "| `minimax-m3` | recipe | unavailable | — | — | — |" in body
+        assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body
+
+    # Missing timestamps cannot prove reuse, and absent jobs do not count.
+    incomplete = {key: deepseek_failed[key] for key in ("name", "conclusion")}
+    body = report(
+        "minimax-m3,deepseek-v4-flash", "failure", [minimax, incomplete], [incomplete]
+    )
+    assert "| `minimax-m3` | recipe | unavailable | — | — | — |" in body
+    assert "| `deepseek-v4-flash` | recipe | unavailable | — | — | — |" in body
 
 
 @pytest.mark.parametrize(
