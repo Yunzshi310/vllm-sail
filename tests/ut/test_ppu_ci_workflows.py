@@ -437,6 +437,38 @@ def test_executor_uses_only_dispatch_with_a_stable_request_identity():
         assert "concurrency" not in config["jobs"][job_id]
 
 
+@pytest.mark.parametrize("name", ["ppu-pr-ci.yaml", "ppu-pr-nightly.yaml"])
+def test_pr_image_selection_follows_authorization_on_the_trusted_checkout(name):
+    config = workflow(name)
+    assert "image_digest" not in config[True]["workflow_dispatch"]["inputs"]
+    jobs = config["jobs"]
+    validate = jobs["validate"]
+    assert validate["steps"][1]["run"].endswith(" validate")
+    if name == "ppu-pr-nightly.yaml":
+        job = jobs["select"]
+        assert job["needs"] == "validate"
+        checkout, image, candidate = job["steps"][:3]
+        assert candidate["with"]["ref"] == "${{ inputs.head_sha }}"
+    else:
+        job = validate
+        checkout, _, image = job["steps"]
+    assert job["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert image["id"] == "image"
+    assert image["env"]["PPU_CI_MANIFEST_PULL_AUTH"] == (
+        "${{ secrets.PPU_CI_MANIFEST_PULL_AUTH }}"
+    )
+    assert all(
+        "PPU_CI_MANIFEST_PULL_AUTH" not in step.get("env", {})
+        for other in jobs.values()
+        for step in other.get("steps", [])
+        if step is not image
+    )
+    assert image["run"] == "python3 -m scripts.ci.ppu_pr_image"
+    assert image["env"]["HEAD_SHA"] == "${{ inputs.head_sha }}"
+    assert image["env"]["PR_NUMBER"] == "${{ inputs.pr_number }}"
+
+
 def test_executor_separates_read_only_pr_execution_and_always_reporting():
     jobs = workflow("ppu-pr-ci.yaml")["jobs"]
     cpu = jobs["cpu"]
@@ -457,6 +489,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
     assert "secrets" not in ppu
     assert ppu["with"] == {
         "pr_head_sha": "${{ inputs.head_sha }}",
+        "image_digest": "${{ needs.validate.outputs.image_digest }}",
         "skip_ppu": "${{ needs.validate.outputs.skip_ppu == 'true' }}",
         "existing_build_run_id": "${{ needs.validate.outputs.existing_build_run_id }}",
         "resolve_native_donors": True,
@@ -491,7 +524,7 @@ def test_executor_separates_read_only_pr_execution_and_always_reporting():
             "upstream_reuse_only",
             "preview_lanes",
         )
-    }
+    } | {"image_digest": "${{ steps.image.outputs.image_digest }}"}
     report = jobs["report"]
     assert report["if"] == "always()"
     assert report["needs"] == ["validate", "cpu", "ppu"]
@@ -817,6 +850,7 @@ def test_pr_pipeline_structure():
         assert "!cancelled()" in job["if"]
         forwarded = job["with"]
         assert forwarded["pr_mode"] is True
+        assert forwarded["image_digest"] == "${{ inputs.image_digest || '' }}"
         assert forwarded["pr_head_sha"] == EXPECTED_SHA
         assert forwarded["wheel_source_sha"] == "${{ inputs.wheel_source_sha || '' }}"
         assert forwarded["build_run_id"] == (
@@ -2486,6 +2520,7 @@ def test_recipe_public_flag_controls_callers_and_gate(build_jobs, enabled):
             "",
         ),
         ("workflow_dispatch", " light_perf:deepseek-v4.1-flash ", "true", None, ""),
+        ("workflow_dispatch", "light_perf:glm-5.3-flash", "true", None, ""),
         (
             "workflow_dispatch",
             "light_perf:typo",
@@ -2618,23 +2653,31 @@ def test_accuracy_nightly_routes_selected_models(
     assert (
         light_perf["with"]["models"] == "${{ needs.select.outputs.light_perf_models }}"
     )
-    expect_light_perf = (
-        full_selection or models.strip() == "light_perf:deepseek-v4.1-flash"
-    )
+    selected_perf = models.strip().removeprefix("light_perf:")
+    expect_light_perf = full_selection or models.strip().startswith("light_perf:")
     assert bool(expression(light_perf["if"], context)) == expect_light_perf
     assert (
         bool(expression(light_perf["if"], {**context, "inputs.notify": False}))
         == expect_light_perf
     )
-    assert values.get("light_perf_models", "") == (
-        "deepseek-v4.1-flash" if expect_light_perf else ""
-    )
-    keys = []
+    policies, keys = [], []
     if expect_light_perf:
-        policy = ROOT / "tests/ppu/policy/models/deepseek-v4.1-flash.yaml"
-        presets = yaml.safe_load(policy.read_text())["tiers"]["light_perf"]["presets"]
-        modes = dict.fromkeys(name.partition("_")[0].lower() for name in presets)
-        keys = [f"{policy.stem}-{mode}" for mode in modes]
+        for path in sorted((ROOT / "tests/ppu/policy/models").glob("*.yaml")):
+            if not full_selection and path.stem != selected_perf:
+                continue
+            policy = yaml.safe_load(path.read_text())
+            perf = policy["tiers"].get("light_perf")
+            if not perf or policy["hardware"] != "zhenwu_m890":
+                continue
+            policies.append(path.stem)
+            presets = perf["presets"]
+            if perf.get("group_by_topology"):
+                presets = dict.fromkeys(name.partition("_")[0] for name in presets)
+            keys.extend(
+                f"{path.stem}-{name.lower().replace('_', '-')}" for name in presets
+            )
+        assert policies
+    assert values.get("light_perf_models", "") == ",".join(policies)
     assert values.get("light_perf_keys", "") == ",".join(keys)
     if recipe_slugs is not None:
         selected = [r["key"] for r in json.loads(values["recipe_matrix"])["include"]]
@@ -2754,35 +2797,16 @@ def test_accuracy_nightly_routes_selected_models(
     assert validated.read_text().splitlines()[0] == f"recipe_matrix={payload}"
 
 
-@pytest.mark.parametrize(
-    "hardware,model,execution,scheduled_budget,pr_budget",
-    [
-        ("zhenwu_m890", "minimax-m3", 120, 350, 370),
-        ("zhenwu_810e", "qwen3.8-27b-810e", 120, 350, 370),
-        ("zhenwu_810e", "minimax-m3-810e", 210, 430, 450),
-        ("zhenwu_810e", "minimax-m3.1-flash-810e", 210, 430, 450),
-    ],
-)
-def test_pr_nightly_allows_time_for_the_mount_probe(
-    hardware, model, execution, scheduled_budget, pr_budget
-):
+def test_pr_nightly_allows_time_for_the_mount_probe():
     job = workflow("_ppu-recipe-model-sanity.yaml")["jobs"]["sanity"]
-    probe = find_step(job["steps"], id="mount-probe")["with"]
-    recipe = find_step(job["steps"], id="recipe")["with"]
-    ctx = {"inputs.hardware": hardware, "matrix.model.key": model}
-    assert recipe["timeout_minutes"] == 210
-    assert expression(recipe["execution_timeout_minutes"], ctx) == execution
-    assert (
-        expression(job["timeout-minutes"], {**ctx, "inputs.selected_matrix": ""})
-        == scheduled_budget
+    probe = next(step for step in job["steps"] if step.get("id") == "mount-probe")
+    scheduled_budget = expression(
+        job["timeout-minutes"], {"inputs.selected_matrix": ""}
     )
-    assert (
-        expression(job["timeout-minutes"], {**ctx, "inputs.selected_matrix": "matrix"})
-        == pr_budget
-    )
-    assert recipe["timeout_minutes"] + execution < scheduled_budget
-    assert pr_budget >= scheduled_budget + probe["timeout_minutes"]
-    assert "execution_timeout_minutes" not in probe
+    pr_budget = expression(job["timeout-minutes"], {"inputs.selected_matrix": "matrix"})
+    assert scheduled_budget == 350
+    assert pr_budget >= scheduled_budget + probe["with"]["timeout_minutes"]
+    assert "execution_timeout_minutes" not in probe["with"]
 
 
 @pytest.mark.parametrize(
@@ -4434,7 +4458,6 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
             "budget_start": 3700,
         }
     summary = jobs["summarize"]["steps"]
-    assert jobs["summarize"]["timeout-minutes"] == 15
     assert all(step.get("id") != "execution" for step in summary)
     budget = find_step(summary, id="budget")
     assert budget == find_step(jobs["cpu"]["steps"], id="budget")
@@ -4442,10 +4465,8 @@ def test_reuse_only_executing_jobs_stamp_the_retry_budget(tmp_path):
     assert summary.index(budget) < summary.index(check)
     assert check["env"]["READY"] == "${{ inputs.ready_epoch }}"
     assert check["env"]["ATTEMPT_START"] == "${{ steps.budget.outputs.start }}"
-    assert check["env"]["SUMMARY_STARTED"] == "${{ steps.budget.outputs.runtime }}"
     assert '--run-attempt "$GITHUB_RUN_ATTEMPT"' in check["run"]
     assert '--attempt-start "$ATTEMPT_START"' in check["run"]
-    assert '--summary-started "$SUMMARY_STARTED"' in check["run"]
 
 
 def test_reuse_checks_planned_job_results():
@@ -4783,7 +4804,10 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     assert 'ppu_image_stack.py" capture' in text
     assert 'ppu_image_stack.py" verify' in text
     assert "trap cleanup EXIT" in text
-    assert "ppu_ci_install_wheel_dependency transformers '' --no-cache-dir" in text
+    assert "ppu_ci_wheel_requirements transformers ''" in text
+    assert "ppu_ci_install" not in text
+    assert "PIP_INDEX_URL" not in text
+    assert text.count("python -m pip install") == 1
     assert "requirements/dev.txt" not in text
     assert "current_platform.is_ppu()" in text
     assert "VLLM_TARGET_DEVICE=cpu" in text
@@ -4802,7 +4826,7 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
     "change,reason",
     [
         ({}, None),
-        ({"count": 2, "expected": 2}, None),
+        ({"count": 2, "expected": 2, "numba_version": "0.68.0"}, None),
         ({"count": 0, "expected": 0, "is_ppu": False, "available": False}, None),
         ({"count": 0, "expected": 0}, "namespace"),
         ({"count": 2, "expected": 2, "bad_index": 1}, "non-M890"),
@@ -4820,6 +4844,15 @@ def test_upstream_reuse_script_protects_image_and_wheel_imports_and_is_fail_clos
 def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
     tmp_path, monkeypatch, change, reason
 ):
+    import importlib.metadata
+
+    def version(name):
+        assert name == "numba"
+        if "numba_version" not in change:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return change["numba_version"]
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
     values = {
         "is_ppu": True,
         "available": True,
@@ -4852,7 +4885,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
         ),
     )
     modules = {
-        "numba": types.SimpleNamespace(__version__="0.65.0"),
+        "numba": None,  # An optional package must not be imported by preflight.
         "tblib": types.SimpleNamespace(__version__="3.1.0"),
         "torchvision": types.SimpleNamespace(__version__="0.28.0"),
         "torch": torch,
@@ -4893,6 +4926,7 @@ def test_reuse_preflight_rejects_wrong_device_and_checkout_imports(
             identity["devices"]
             == [{"name": "ZW-M890P", "capability": [8, 9]}] * values["count"]
         )
+        assert identity["numba_version"] == change.get("numba_version")
         assert identity["torchvision_version"] == "0.28.0"
         assert identity["hf_home"] == "/nas_aisw/datasets/hf_cache"
         assert identity["hf_hub_cache"] == "/nas_aisw/datasets/hf_cache/hub"
@@ -5242,13 +5276,11 @@ def test_fast_sanity_skips_hosted_prepare_with_preflight_and_uses_board_parallel
     assert worker["env"]["PPU_CI_RECIPE_HARDWARE"] == "${{ inputs.hardware }}"
     assert retention["env"]["JOB_NAME"] == "${{ steps.recipe.outputs.job_name }}"
     assert retention["env"]["LOG_DIR"] == "${{ steps.runtime.outputs.log_dir }}"
+    queue = int(worker["with"]["timeout_minutes"])
+    execution = int(worker["with"]["execution_timeout_minutes"])
+    assert (queue, execution) == (90, 45)
     assert sanity["timeout-minutes"] == 150
-    assert worker["with"]["timeout_minutes"] == 90
-    assert worker["with"]["execution_timeout_minutes"] == 45
-    assert (
-        worker["with"]["timeout_minutes"] + worker["with"]["execution_timeout_minutes"]
-        < sanity["timeout-minutes"]
-    )
+    assert sanity["timeout-minutes"] - queue - execution >= 15
     assert "${{ inputs.hardware }}" in wf["concurrency"]["group"]
     for hardware, board in (
         ("zhenwu_m890", "ZW-M890P"),
@@ -6284,9 +6316,8 @@ def test_pr_device_workflows_enforce_sail_cluster_k8s_security_and_scheduling_in
         assert with_cfg["source_dir"] == "/workspace/staged"
         timeout = with_cfg["timeout_minutes"]
         if mode == "upstream-reuse":
-            assert timeout == "${{ steps.dispatch.outputs.minutes }}"
-        else:
-            assert int(timeout) > 0
+            timeout = expression(timeout, {"inputs.pr_mode": True})
+        assert int(timeout) > 0
         assert "host_network" not in with_cfg
         assert "host_ipc" not in with_cfg
         assert f'scripts/ci/ppu_k8s_pod_entrypoint.sh" {mode}' in with_cfg["command"]
@@ -6436,13 +6467,7 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
     ) -> tuple[bytes, list[str]]:
         return encode_artifact_bundle(files, nonce, symlink_member=symlink_member)
 
-    def _run_case(
-        case_name: str,
-        monitor_lines: list[str],
-        outcome: str = "success",
-        *,
-        cluster_queue_seconds: str = "0",
-    ):
+    def _run_case(case_name: str, monitor_lines: list[str], outcome: str = "success"):
         case_dir = tmp_path / case_name
         art_dir = case_dir / "artifacts"
         log_dir = case_dir / "logs"
@@ -6459,7 +6484,6 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
                 "JOB_NAME": "job-1",
                 "PPU_CI_ARTIFACT_DIR": str(art_dir),
                 "WORKER_OUTCOME": outcome,
-                "CLUSTER_QUEUE_SECONDS": cluster_queue_seconds,
             },
         )
         return res, art_dir
@@ -6475,22 +6499,6 @@ def test_k8s_artifact_collectors_fail_closed_on_corrupt_symlink_and_missing_outp
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
     if bisect:
         assert list(art_ok.iterdir()) == [art_ok / "bisect-result.json"]
-    if job_id == "upstream-reuse":
-        queue_file = art_ok / "reuse" / "cluster-queue.txt"
-        assert queue_file.read_bytes() == b"0"
-        assert stat.S_IMODE(queue_file.stat().st_mode) == 0o600
-        for invalid in ("", "-1", "1.5"):
-            res, art = _run_case(
-                "bad_queue_" + invalid, valid_lines, cluster_queue_seconds=invalid
-            )
-            assert res.returncode != 0
-            assert "Missing or invalid cluster queue_duration_seconds" in res.stderr
-            assert not any(art.iterdir())
-        res, art = _run_case(
-            "worker_failed", valid_lines, "failure", cluster_queue_seconds=""
-        )
-        assert res.returncode == 0, res.stderr
-        assert not (art / "reuse" / "cluster-queue.txt").exists()
 
     # 2. Missing bundle fails closed on success, allowed on worker failure.
     res_missing, art_missing = _run_case("missing_ok", ["[worker-0] hello"], "success")
@@ -7517,60 +7525,62 @@ def test_canary_collect_bisect_rejects_non_json_and_sensitive_fields(
         assert signature not in res.stdout and signature not in res.stderr
 
 
-@pytest.mark.parametrize(
-    "pr_mode,minutes,exec_minutes,exec_budget_s,job_timeout",
-    [(True, 60, 30, 1800, 105), (False, 100, 100, 0, 220)],
-)
-def test_reuse_cluster_submission_separates_queue_and_execution_budgets(
-    tmp_path, pr_mode, minutes, exec_minutes, exec_budget_s, job_timeout
-):
+def test_reuse_cluster_dispatch_only_records_the_submission_time(tmp_path):
     job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["upstream-reuse"]
-    ctx = {"inputs.pr_mode": pr_mode}
-    assert expression(job["timeout-minutes"], ctx) == job_timeout
     step = find_step(job["steps"], id="dispatch")
     output = tmp_path / "time"
-    assert step["env"] == {"PR_MODE": "${{ inputs.pr_mode }}"}
     run_shell(
-        "date() { echo 1000; }\n" + step["run"],
-        env=dict(os.environ, PR_MODE=str(pr_mode).lower()),
+        "date() { echo 3700; }\n" + step["run"],
         output=output,
         strict=True,
         check=True,
     )
-    outputs = read_github_file(output)
-    assert outputs == dict(
-        epoch="1000",
-        minutes=str(minutes),
-        exec_minutes=str(exec_minutes),
-        exec_budget_s=str(exec_budget_s),
-    )
+    assert read_github_file(output) == {"epoch": "3700"}
     cluster = find_step(job["steps"], id="cluster")
-    assert cluster["with"]["execution_timeout_minutes"] == (
-        "${{ steps.dispatch.outputs.exec_minutes }}"
+    assert (
+        cluster["env"]["REUSE_DISPATCH_EPOCH"] == "${{ steps.dispatch.outputs.epoch }}"
     )
-    assert cluster["env"]["REUSE_EXEC_BUDGET_S"] == (
-        "${{ steps.dispatch.outputs.exec_budget_s }}"
+
+
+@pytest.mark.parametrize("pr_mode", [True, False])
+def test_reuse_queue_and_setup_have_separate_timeouts(tmp_path, pr_mode):
+    jobs = workflow("_ppu-upstream-reuse.yaml")["jobs"]
+    cpu = find_step(
+        jobs["cpu"]["steps"], name="Run CPU shards with no visible accelerators"
     )
-    assert "REUSE_DEADLINE" not in cluster["env"]
-    collect = find_step(job["steps"], name="Collect and validate K8s pod artifacts")
-    assert collect["env"]["CLUSTER_QUEUE_SECONDS"] == (
-        "${{ steps.cluster.outputs.queue_duration_seconds }}"
+    ppu = jobs["upstream-reuse"]
+    cluster = find_step(ppu["steps"], id="cluster")
+    summary = find_step(
+        jobs["summarize"]["steps"], name="Validate results against the original plan"
     )
-    fake_ci_checkout(
-        tmp_path / "trusted", {"ppu_k8s_pod_entrypoint.sh": 'echo "$REUSE_DEADLINE"\n'}
-    )
+    ctx = {"inputs.pr_mode": pr_mode}
+    budget = "1800" if pr_mode else "0"
+    for step in (cpu, cluster):
+        assert "REUSE_DEADLINE" not in step["env"]
+        assert expression(step["env"]["REUSE_TEST_BUDGET"], ctx) == budget
+    assert expression(summary["env"]["BUDGET"], ctx) == budget
+
+    # cluster-run separates scheduling from execution only with an explicit
+    # execution timeout. Nightly retains its combined, longer limit.
+    queue = expression(cluster["with"]["timeout_minutes"], ctx)
+    execution = expression(cluster["with"]["execution_timeout_minutes"], ctx)
+    assert (queue, execution) == ((60, "45") if pr_mode else (100, ""))
+    assert queue + int(execution or 0) < ppu["timeout-minutes"] == 120
+    assert expression(jobs["cpu"]["timeout-minutes"], ctx) == (45 if pr_mode else 90)
+    assert jobs["summarize"]["timeout-minutes"] == 15
+
+    fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": 'echo "$REUSE_TEST_BUDGET"\n'})
     result = run_shell(
-        "date() { echo 4000; }\n" + cluster["with"]["command"],
-        env=dict(
-            os.environ,
-            REUSE_EXEC_BUDGET_S=outputs["exec_budget_s"],
-            SOURCE_DIR=str(tmp_path),
-            SAIL_K8S_TRUSTED_REL="trusted",
-        ),
+        cpu["run"],
+        env={
+            "PATH": os.environ["PATH"],
+            "SOURCE": str(tmp_path),
+            "REUSE_TEST_BUDGET": budget,
+        },
         strict=True,
         check=True,
     )
-    assert result.stdout.strip() == ("5790" if pr_mode else "0")
+    assert result.stdout.strip() == budget
 
 
 def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
@@ -7593,38 +7603,34 @@ def test_reuse_cpu_activates_the_runtime_without_a_login_shell(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "deadline,expected",
+    "settings,deadline,budget",
     [
-        ("0", "start"),
-        ("1300", "--kill-after=10s 300s 1290"),
-        ("1010", None),
-        ("999", None),
-        ("", None),
+        ({"REUSE_TEST_BUDGET": "1800"}, "0", "1800"),
+        ({"REUSE_TEST_BUDGET": "0"}, "0", "0"),
+        # A formal run still invokes the new launcher from the old workflow.
+        ({"REUSE_DEADLINE": "7300"}, "7300", "0"),
+        ({}, "0", "0"),
     ],
 )
-def test_reuse_cpu_install_and_execution_share_the_pr_deadline(
-    tmp_path, deadline, expected
+def test_reuse_launcher_forwards_execution_budget_and_legacy_deadline(
+    tmp_path, settings, deadline, budget
 ):
-    job = workflow("_ppu-upstream-reuse.yaml")["jobs"]["cpu"]
-    timeout = job["timeout-minutes"]
-    for pr_mode, minutes in ((True, 45), (False, 90)):
-        assert expression(timeout, {"inputs.pr_mode": pr_mode}) == minutes
-    budget = find_step(job["steps"], id="budget")["with"]["script"]
-    assert "const runtime = Math.floor(Date.now() / 1000);" in budget
-    assert "const deadline = pr ? runtime + 1800 : 0;" in budget
-    step = find_step(job["steps"], name="Run CPU shards with no visible accelerators")
-    assert step["env"]["REUSE_DEADLINE"] == "${{ steps.budget.outputs.deadline }}"
-    assert step["env"]["REUSE_RUNTIME_EPOCH"] == "${{ steps.budget.outputs.runtime }}"
-    fake_ci_checkout(tmp_path, {"ppu_upstream_reuse.sh": "echo start\n"})
+    script = (ROOT / "scripts/ci/ppu_upstream_reuse.sh").read_text()
+    # Capture the real executor invocation after the wheel and device checks.
     result = run_shell(
-        'date() { echo 1000; }\ntimeout() { echo "$1 $2 $REUSE_DEADLINE"; }\n'
-        + step["run"],
-        env=dict(os.environ, REUSE_DEADLINE=deadline, SOURCE=str(tmp_path)),
+        'python() { printf "%s\\n" "$@"; }\n' + script[script.index("executor=") :],
+        env={
+            "PATH": os.environ["PATH"],
+            "ROOT_DIR": str(ROOT),
+            "VLLM_SOURCE_ROOT": str(tmp_path),
+            "REUSE_RESULTS_DIR": str(tmp_path),
+            "REUSE_PLAN": "plan.json",
+            "REUSE_SHARD": "ppu-2",
+            **settings,
+        },
         strict=True,
+        check=True,
     )
-    if expected is None:
-        assert result.returncode != 0
-        assert "start" not in result.stdout
-    else:
-        assert result.returncode == 0
-        assert result.stdout.strip() == expected
+    args = result.stdout.splitlines()
+    assert args[args.index("--deadline") + 1] == deadline
+    assert args[args.index("--budget") + 1] == budget

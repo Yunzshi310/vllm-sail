@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -285,6 +286,8 @@ def test_real_failure_and_continuation(mini, code, expected):
         )
     rows = reuse.read_json(Path("data/report-cpu-0.json"))["files"]
     assert [r["status"] for r in rows] == [expected, "passed"]
+    if expected == "timeout":
+        assert "file timeout" in rows[0]["reason"]
     for row in rows:
         assert (Path("data") / row["log"]).is_file()
         assert (Path("data") / row["junit"][0]).is_file()
@@ -337,11 +340,6 @@ def test_distributed_receipts_match_plan(mini):
     assert usage["queue_s"] == 6
     assert usage["prepare_s"] == 7
     assert usage["occupied_card_hours"] == 0.023
-    # Local and historical reports can omit queue evidence, or clamp it to the interval.
-    for seconds, queued in ((1, 1), (3000, 3)):
-        Path("cluster-queue.txt").write_text(str(seconds))
-        usage = check()["resources"]["ppu-0"]
-        assert (usage["queue_s"], usage["prepare_s"]) == (3 + queued, 10 - queued)
     report["cards_per_node"] = 1
     with pytest.raises(ValueError, match="Resource mismatch"):
         check()
@@ -373,16 +371,15 @@ def test_only_deletions_are_allowed_to_have_no_jobs(tmp_path, monkeypatch):
     }
     monkeypatch.chdir(tmp_path)
     Path("plan.json").write_text(json.dumps(plan))
-    args = (
+    monkeypatch.setattr(reuse.time, "time", lambda: 3705)
+    reuse.main(
         "summarize --results . --ready-epoch 100 --budget 1800 "
         "--run-attempt 2 --attempt-start 3700".split()
     )
-    monkeypatch.setattr(reuse.time, "time", lambda: 3705)
-    reuse.main(args)
-    assert reuse.read_json(Path("summary.json"))["budget_elapsed_s"] == 5
-    monkeypatch.setattr(reuse.time, "time", lambda: 4605)
-    reuse.main([*args, "--summary-started", "4600"])
-    assert reuse.read_json(Path("summary.json"))["budget_elapsed_s"] == 5
+    assert reuse.read_json(Path("summary.json"))["budget_elapsed_s"] == 0
+    with pytest.raises(SystemExit, match="1"):
+        reuse.main("summarize --results . --ready-epoch 3706 --budget 1800".split())
+    assert "Wheel readiness in the future" in Path("summary.json").read_text()
 
 
 def test_local_module_matching_resource_shape_and_junit_evidence(mini, monkeypatch):
@@ -449,52 +446,85 @@ def test_allowed_skips_are_reason_and_count_limited(count, reason):
         reuse.runner.validate_counts(file, counters, cards=0)
 
 
-def test_pr_budget_excludes_queue_wait_and_charges_summary(mini, monkeypatch):
+@pytest.mark.parametrize("cleanup", [0, 1])
+def test_shard_budget_starts_after_setup_and_does_not_reset(mini, monkeypatch, cleanup):
+    generate(Path.cwd(), "a", [A, B, C])
+    for path in (A, B, C):
+        Path(path).touch()
+    reuse.main(["plan", *mini, "--cpu-shards", "1"])
+    elapsed = 0
+    limits = []
+
+    def prepare(*args):
+        nonlocal elapsed
+        elapsed += 2100
+
+    def execute(file, work, dest, source, shard, timeout, *args):
+        nonlocal elapsed
+        limits.append(timeout)
+        elapsed += min(timeout, 500)
+        if len(limits) == len(shard["files"]):
+            elapsed += cleanup
+        return {"status": "passed", "path": file["path"]}
+
+    clock = SimpleNamespace(time=lambda: 100 + elapsed, monotonic=lambda: elapsed)
+    monkeypatch.setattr(reuse.runner, "time", clock)
+    monkeypatch.setattr(reuse.runner, "prepare_view", prepare)
+    monkeypatch.setattr(reuse.runner, "run_file", execute)
+    cmd = ["run", *mini, "--shard", "cpu", "--results", "data", "--budget", "1200"]
+    if cleanup:
+        with pytest.raises(SystemExit, match="1"):
+            reuse.main(cmd)
+    else:
+        reuse.main(cmd)
+    report = reuse.read_json(Path("data/report-cpu-0.json"))
+    assert report["started"] == 2200
+    assert report["finished"] == 3400 + cleanup
+    assert report["files"][-1]["status"] == ("timeout" if cleanup else "passed")
+    assert limits == [600, 600, 200]
+
+
+def test_shard_timeout_stops_pytest_and_prevents_next_file(mini):
+    generate(Path.cwd(), "a", [A, B])
+    Path(A).write_text("def test_hang(): import time; time.sleep(30)\n")
+    Path(B).write_text("def test_later(): pass\n")
+    reuse.main(["plan", *mini, "--cpu-shards", "1"])
+    with pytest.raises(SystemExit, match="2"):
+        reuse.main(
+            ["run", *mini, "--shard", "cpu", "--results", "data", "--budget", "2"]
+        )
+    (row,) = reuse.read_json(Path("data/report-cpu-0.json"))["files"]
+    assert row["status"] == "timeout"
+    assert "shard budget" in row["reason"]
+    assert not Path("data/cpu-0-1.log").exists()
+
+
+def test_pr_budget_excludes_wait_setup_and_summary(mini, monkeypatch):
     generate(Path.cwd(), "a", [A])
     Path(A).write_text("def test_ok(): pass\n")
     reuse.main(["plan", *mini])
     reuse.main(["run", *mini, "--shard", "cpu", "--results", "data"])
-    report = Path("data/report-cpu-0.json")
-    info = reuse.read_json(report)
-    info.update(dispatched=100, runtime_started=2500, started=2600, finished=3100)
-    report.write_text(json.dumps(info))
-    Path("data/attempt.json").write_text(
-        json.dumps({"attempt": 1, "budget_start": 100})
-    )
-    args = (
-        "summarize --results data --ready-epoch 100 --budget 1800 --summary-started 4000"
-    ).split()
-    monkeypatch.setattr(reuse.time, "time", lambda: 4020)
+    args = ["summarize", "--results", "data", "--ready-epoch", "1", "--budget", "1800"]
+    path = Path("data/report-cpu-0.json")
+    report = reuse.read_json(path)
+    report.update(dispatched=10, runtime_started=2500, started=2600, finished=4400)
+    path.write_text(json.dumps(report))
+    monkeypatch.setattr(reuse.time, "time", lambda: 4700)
     reuse.main(args)
     summary = reuse.read_json(Path("summary.json"))
-    assert summary["resources"]["cpu-0"]["queue_s"] == 2400
-    assert summary["resources"]["cpu-0"]["prepare_s"] == 100
-    assert summary["resources"]["cpu-0"]["active_s"] == 600
-    assert summary["wheel_to_tests_s"] == {"CPU": 3000}
-    assert summary["elapsed_s"] == 3920
-    assert summary["summary_s"] == 920
-    assert summary["budget_elapsed_s"] == 620
-
-    monkeypatch.setattr(reuse.time, "time", lambda: 5200)
-    reuse.main(args)
-    monkeypatch.setattr(reuse.time, "time", lambda: 5201)
-    with pytest.raises(SystemExit, match="1"):
-        reuse.main(args)
-    assert reuse.read_json(Path("summary.json"))["errors"] == [
-        "Reuse exceeded its 1800s budget: 1801s"
-    ]
-    # Dropping the runtime timestamp would otherwise hide 100s of CPU setup.
-    for field in ("dispatched", "runtime_started"):
-        for invalid in (None, 0, str(info[field])):
-            broken = {**info, field: invalid}
-            if invalid is None:
-                del broken[field]
-            report.write_text(json.dumps(broken))
-            with pytest.raises(SystemExit, match="^1$"):
-                reuse.main(args)
-            assert reuse.read_json(Path("summary.json"))["errors"] == [
-                f"cpu-0: invalid execution attempt: {field} must be a positive integer"
-            ]
+    assert summary["budget_elapsed_s"] == 1800
+    assert summary["elapsed_s"] == 4699
+    assert summary["summary_s"] == 300
+    assert summary["resources"]["cpu-0"]["queue_s"] == 2490
+    for end, error in (
+        (4401, "exceeded"),
+        (2599, "invalid test interval"),
+        (4701, "future"),
+    ):
+        path.write_text(json.dumps(dict(report, finished=end)))
+        with pytest.raises(SystemExit, match="1"):
+            reuse.main(args)
+        assert error in Path("summary.json").read_text()
 
 
 def test_retry_budget_excludes_wait_between_attempts(mini, fake_ppu, monkeypatch):
@@ -512,161 +542,69 @@ def test_retry_budget_excludes_wait_between_attempts(mini, fake_ppu, monkeypatch
         "1800",
     ]
 
-    def shard(
-        name, attempt, start, runtime, finished, *, cluster_queue_s=3000, **timing
-    ):
+    def shard(name, attempt, start, finished, *, wait=100):
         folder = Path("data", name)
         if not folder.exists():
             reuse.main(["run", *mini, "--shard", name, "--results", str(folder)])
         report = folder / f"report-{name}.json"
         info = reuse.read_json(report)
         info.update(
-            planned=100 if info["cards_per_node"] else 0,
-            runner_started=0,
-            dispatched=100,
-            runtime_started=runtime,
-            started=runtime + 20,
+            planned=150,
+            dispatched=150,
+            runtime_started=start + wait,
+            started=start + wait + 20,
             finished=finished,
         )
-        info.update(timing)
         report.write_text(json.dumps(info))
         (folder / "attempt.json").write_text(
             json.dumps({"attempt": attempt, "budget_start": start})
         )
-        if info["cards_per_node"]:
-            (folder / "cluster-queue.txt").write_text(str(cluster_queue_s))
-        return report
 
-    def check(attempt, now, ok, *, attempt_start=None, summary_started=None):
+    def check(attempt, now, ok, *, attempt_start=None):
         monkeypatch.setattr(reuse.time, "time", lambda: now)
         cmd = [*args, "--run-attempt", str(attempt)]
         if attempt_start is not None:
             cmd.extend(["--attempt-start", str(attempt_start)])
-        if summary_started is not None:
-            cmd.extend(["--summary-started", str(summary_started)])
         if ok:
             reuse.main(cmd)
         else:
-            with pytest.raises(SystemExit, match="^1$"):
+            with pytest.raises(SystemExit, match="1"):
                 reuse.main(cmd)
         return reuse.read_json(Path("summary.json"))
 
-    shard("cpu-0", 1, 100, 2500, 3100)
-    shard("ppu-1", 1, 100, 3500, 4050, runner_started=450, dispatched=500)
-    summary = check(1, 4970, True, summary_started=4950)
-    assert summary["budget_elapsed_s"] == 620
-    assert summary["resources"]["ppu-1"]["queue_s"] == 3350
-    assert summary["resources"]["ppu-1"]["active_s"] == 600
-    assert summary["wheel_to_tests_s"] == {"CPU": 3000, "PPU": 3950}
-    assert summary["elapsed_s"] == 4870
-    # Without a summary timestamp, charge everything after the last shard.
-    assert check(1, 4070, True)["budget_elapsed_s"] == 620
-
-    # A summary-only retry has 1200 seconds of active time left.
-    retry = check(2, 9100, True, attempt_start=7000, summary_started=7900)
-    assert retry["summary_s"] == 2100
+    shard("cpu-0", 1, 100, 950)
+    # The PPU can start after the entire CPU test window and still get 1800s.
+    shard("ppu-1", 1, 100, 3920, wait=2000)
+    assert check(1, 4100, True)["budget_elapsed_s"] == 1800
+    retry = check(2, 4705, True, attempt_start=4700)
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 3820}
+    assert retry["elapsed_s"] == 4605
+    assert retry["summary_s"] == 5
     assert retry["budget_elapsed_s"] == 1800
-    failure = check(2, 9101, False, attempt_start=7000, summary_started=7900)
-    assert failure["errors"] == ["Reuse exceeded its 1800s budget: 1801s"]
-    for invalid in (None, 4049, 9101):
-        failure = check(2, 9100, False, attempt_start=invalid, summary_started=7900)
+    for invalid in (None, 3919, 4706):
+        failure = check(2, 4705, False, attempt_start=invalid)
         assert "retry start" in failure["errors"][0]
-    for invalid in (-1, 6999, 9101):
-        failure = check(2, 9100, False, attempt_start=7000, summary_started=invalid)
-        assert "Invalid summary runtime start" in failure["errors"]
 
-    # Only a rerun of a shard starts a new execution window.
-    shard("ppu-1", 2, 7000, 10100, 10300, runner_started=7050, dispatched=7100)
-    retry = check(2, 11260, True, attempt_start=7000, summary_started=11200)
-    assert retry["budget_elapsed_s"] == 310
-    assert retry["wheel_to_tests_s"] == {"CPU": 3000, "PPU": 10200}
-    assert retry["resources"]["ppu-1"]["queue_s"] == 3050
-    # Later summary-only retries keep the latest execution's 250 seconds.
-    retry = check(3, 15950, True, attempt_start=15000, summary_started=15900)
-    assert retry["summary_s"] == 950
-    assert retry["budget_elapsed_s"] == 300
+    # Rerun only the PPU. The inherited CPU shard took the longest (730s).
+    shard("ppu-1", 2, 4700, 5000)
+    retry = check(2, 5060, True, attempt_start=4700)
+    assert retry["elapsed_s"] == 4960
+    assert retry["budget_elapsed_s"] == 730
+    assert retry["wheel_to_tests_s"] == {"CPU": 850, "PPU": 4900}
+    assert retry["resources"]["ppu-1"]["queue_s"] == 100
+    retry = check(3, 9050, True, attempt_start=9000)
+    assert retry["summary_s"] == 50
+    assert retry["budget_elapsed_s"] == 730
 
     # A newer execution cannot rescue a shard that exceeded its own budget.
-    shard("cpu-0", 1, 100, 2500, 4301)
-    failure = check(2, 11260, False, attempt_start=7000, summary_started=11200)
-    assert failure["errors"] == ["cpu-0: completion outside execution budget"]
-    failure = check(3, 15950, False, attempt_start=15000, summary_started=15900)
-    assert failure["errors"] == ["cpu-0: completion outside execution budget"]
-    shard("cpu-0", 1, 100, 2500, 3100)
-    # PPU host setup counts even if the pod itself finished inside its limit.
-    report = shard("ppu-1", 2, 7000, 10100, 11860, runner_started=7030, dispatched=7100)
-    failure = check(2, 12000, False, summary_started=12000)
-    assert failure["budget_elapsed_s"] == 1830
-    assert "ppu-1: completion outside execution budget" in failure["errors"]
-    info = reuse.read_json(report)
-    for field in (
-        "planned",
-        "runner_started",
-        "dispatched",
-        "runtime_started",
-        "started",
-        "finished",
-    ):
-        for invalid in (None, 0, str(info[field])):
-            broken = {**info, field: invalid}
-            if invalid is None:
-                del broken[field]
-            report.write_text(json.dumps(broken))
-            failure = check(2, 12000, False, summary_started=12000)
-            assert failure["errors"] == [
-                f"ppu-1: invalid execution attempt: {field} must be a positive integer"
-            ]
-
-    # Both 50s of host setup and 40s of workspace staging are active, regardless of queue time.
-    for pod_s, charged in ((1740, 1840), (1700, 1800)):
-        for queue_s in (0, 3000):
-            runtime = 7100 + queue_s + 40
-            finished = runtime + pod_s
-            shard(
-                "ppu-1",
-                2,
-                7000,
-                runtime,
-                finished,
-                runner_started=7050,
-                dispatched=7100,
-                cluster_queue_s=queue_s,
-            )
-            summary = check(2, finished + 10, charged <= 1800, summary_started=finished)
-            assert summary["budget_elapsed_s"] == charged
-            usage = summary["resources"]["ppu-1"]
-            assert usage["queue_s"] == 50 + queue_s
-            assert usage["prepare_s"] == 110
-            assert usage["active_s"] == (finished - 7050) - queue_s
-            if charged > 1800:
-                assert (
-                    f"Reuse exceeded its 1800s budget: {charged}s" in summary["errors"]
-                )
-
-    queue_file = report.parent / "cluster-queue.txt"
-    for invalid in (None, "", "-1", "1.5", "3041"):
-        if invalid is None:
-            queue_file.unlink()
-        else:
-            queue_file.write_text(invalid)
-        failure = check(2, finished + 10, False, summary_started=finished)
-        assert failure["errors"] == [
-            "ppu-1: invalid execution attempt: Missing or inconsistent cluster queue duration"
-        ]
-
-    for attempt, start, runtime in ((3, 7000, 10100), (2, 7000, 6999), (1, 110, 10100)):
-        shard(
-            "ppu-1",
-            attempt,
-            start,
-            runtime,
-            runtime + 100,
-            runner_started=7050,
-            dispatched=7100,
-        )
-        assert "ppu-1: invalid execution attempt" in check(2, 11260, False)["errors"][0]
+    shard("cpu-0", 1, 100, 2021)
+    assert "cpu-0" in check(2, 5060, False)["errors"][0]
+    assert "cpu-0" in check(3, 9050, False, attempt_start=9000)["errors"][0]
+    shard("cpu-0", 1, 100, 950)
+    shard("ppu-1", 3, 4900, 5050)
+    assert "ppu-1" in check(2, 5060, False)["errors"][0]
     Path("data/ppu-1/attempt.json").unlink()
-    assert "ppu-1: invalid execution attempt" in check(2, 11260, False)["errors"][0]
+    assert "ppu-1" in check(2, 5060, False)["errors"][0]
 
 
 def test_checked_in_inventory_selection_on_bare_cpu():
@@ -677,6 +615,12 @@ def test_checked_in_inventory_selection_on_bare_cpu():
     assert important
     assert reuse.selection(modules, "pr", [code]) == (sorted(important), [])
     assert reuse.selection(modules, "all", []) == (sorted(p.stem for p in paths), [])
+    for image_file in (
+        "scripts/ci/ppu_ci_images.json",
+        "scripts/ci/ppu_recipe_default_image.lock.json",
+        "scripts/ci/ppu_pr_image.py",
+    ):
+        assert reuse.selection(modules, "pr", [image_file]) == (sorted(modules), [])
 
     for path in paths:
         change = path.relative_to(reuse.ROOT).as_posix()

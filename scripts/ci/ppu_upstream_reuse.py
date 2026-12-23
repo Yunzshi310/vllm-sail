@@ -173,6 +173,8 @@ def selection(modules, scope, changes, requested=()):
             "scripts/ci/ppu_wheel_manifest.py",
             "scripts/ci/ppu_ci_images.py",
             "scripts/ci/ppu_ci_images.json",
+            "scripts/ci/ppu_recipe_default_image.lock.json",
+            "scripts/ci/ppu_pr_image.py",
             ".github/vllm-main-verified.commit",
         }:
             return sorted(modules), []
@@ -273,6 +275,8 @@ def local_plan(args):
 def run_command(args):
     from concurrent.futures import ThreadPoolExecutor
 
+    if args.budget:
+        positive(args.budget, "budget")
     if args.module:
         plan = local_plan(args)
         shards = plan["shards"]
@@ -321,6 +325,7 @@ def run_command(args):
                 positive(args.timeout, "timeout"),
                 args.deadline,
                 check_cancelled=check_cancelled,
+                test_budget=args.budget,
             )
             for s in shards
         ]
@@ -363,82 +368,6 @@ def verify_identity(plan, shard, root):
         raise ValueError(f"Runtime identity mismatch: {shard['id']}")
 
 
-def _cluster_queue_seconds(path, dispatch_s, *, strict):
-    if not strict and not path.exists():
-        return dispatch_s
-    try:
-        raw = regular(path).read_text(encoding="ascii")
-        if not re.fullmatch(r"[0-9]+", raw):
-            raise ValueError("Expected non-negative integer seconds")
-        seconds = int(raw)
-        if strict and seconds > dispatch_s:
-            raise ValueError("Queue duration exceeds dispatch-to-runtime interval")
-    except (OSError, ValueError) as exc:
-        raise ValueError("Missing or inconsistent cluster queue duration") from exc
-    return min(seconds, dispatch_s)
-
-
-def _resource_timing(report, root, *, run_attempt, ready_epoch, attempt_starts):
-    timing = {}
-    cards = report["cards_per_node"]
-    if run_attempt:
-        stamp = read_json(regular(root / "attempt.json"))
-        attempt = positive(stamp["attempt"], "attempt")
-        start = positive(stamp["budget_start"], "budget_start")
-        started = positive(report.get("started"), "started")
-        finished = positive(report.get("finished"), "finished")
-        runtime = positive(report.get("runtime_started"), "runtime_started")
-        dispatched = positive(report.get("dispatched"), "dispatched")
-        if cards:
-            planned = positive(report.get("planned"), "planned")
-            host = positive(report.get("runner_started"), "runner_started")
-            if planned < ready_epoch or not host <= dispatched <= runtime:
-                raise ValueError("Inconsistent execution timing")
-        else:
-            if dispatched < ready_epoch:
-                raise ValueError("Inconsistent execution timing")
-            # CPU dispatch records plan time; work starts directly on the runner.
-            planned = report.get("planned") or dispatched
-            host = dispatched = runtime
-        if (
-            attempt > run_attempt
-            or not ready_epoch <= start <= host <= runtime <= started <= finished
-            or attempt_starts.setdefault(attempt, start) != start
-        ):
-            raise ValueError("Inconsistent execution timing")
-        # Inherited plan timestamps predate the retry queue.
-        planned = max(planned, start)
-        timing = {"attempt": attempt, "budget_start": start}
-    else:
-        started = report["started"]
-        finished = report["finished"]
-        runtime = report.get("runtime_started") or started
-        dispatched = report.get("dispatched") or runtime
-        host = report.get("runner_started") or dispatched
-        planned = max(report.get("planned") or host, 0)
-
-    dispatch_s = max(0, runtime - dispatched)
-    cluster_queue_s = (
-        _cluster_queue_seconds(
-            root / "cluster-queue.txt", dispatch_s, strict=bool(run_attempt)
-        )
-        if cards
-        else dispatch_s
-    )
-    # Cluster-run stages the workspace in the time not spent waiting for K8s.
-    staging_s = dispatch_s - cluster_queue_s
-    prepare_s = max(0, dispatched - host) + staging_s + max(0, started - runtime)
-    execute_s = finished - started
-    return {
-        **timing,
-        "queue_s": max(0, host - planned) + cluster_queue_s,
-        "prepare_s": prepare_s,
-        "execute_s": execute_s,
-        "active_s": prepare_s + execute_s,
-        "finished": finished,
-    }
-
-
 def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
     errors = []
     attempt_starts = {1: ready_epoch}
@@ -474,30 +403,48 @@ def summarize(plan, results, *, run_attempt=0, ready_epoch=0):
                 verify_identity(plan, shard, roots[key])
             except (KeyError, OSError, ValueError) as exc:
                 errors.append(f"{key}: {exc}")
-            try:
-                timing = _resource_timing(
-                    report,
-                    roots[key],
-                    run_attempt=run_attempt,
-                    ready_epoch=ready_epoch,
-                    attempt_starts=attempt_starts,
-                )
-            except (KeyError, OSError, TypeError, ValueError) as exc:
-                if not run_attempt:
-                    raise
-                errors.append(f"{key}: invalid execution attempt: {exc}")
-            else:
-                resources[key] = {
-                    **timing,
-                    "nodes": shard["nodes"],
-                    "cards_per_node": shard["cards_per_node"],
-                }
-                usage = roots[key] / "cluster-hours.txt"
-                if shard["cards_per_node"] and usage.exists():
-                    hours = float(regular(usage).read_text())
-                    if not 0 <= hours < float("inf"):
-                        raise ValueError(f"Invalid cluster usage for {key}")
-                    resources[key]["occupied_card_hours"] = hours
+            started = positive(report["started"], "test start")
+            finished = positive(report["finished"], "test finish")
+            if not ready_epoch <= started <= finished:
+                errors.append(f"{key}: invalid test interval")
+            runtime = report["runtime_started"] or started
+            dispatched = report["dispatched"] or runtime
+            timing = {}
+            if run_attempt:
+                try:
+                    stamp = read_json(regular(roots[key] / "attempt.json"))
+                    attempt = positive(stamp["attempt"], "attempt")
+                    start = positive(stamp["budget_start"], "budget_start")
+                    if (
+                        attempt > run_attempt
+                        or not ready_epoch <= start <= started
+                        or attempt_starts.setdefault(attempt, start) != start
+                    ):
+                        raise ValueError("Inconsistent execution timing")
+                    timing = {"attempt": attempt, "budget_start": start}
+                    # Inherited plan timestamps predate the retry queue.
+                    dispatched = max(dispatched, start)
+                except (KeyError, OSError, TypeError, ValueError) as exc:
+                    errors.append(f"{key}: invalid execution attempt: {exc}")
+            # The PPU path queues an orchestration runner, then a cluster
+            # allocation. On CPU the tests run directly on the first runner.
+            host = report.get("runner_started") or dispatched
+            planned = max(report.get("planned") or host, timing.get("budget_start", 0))
+            resources[key] = {
+                **timing,
+                "nodes": shard["nodes"],
+                "cards_per_node": shard["cards_per_node"],
+                "queue_s": max(0, host - planned) + max(0, runtime - dispatched),
+                "prepare_s": max(0, dispatched - host) + max(0, started - runtime),
+                "execute_s": finished - started,
+                "finished": finished,
+            }
+            usage = roots[key] / "cluster-hours.txt"
+            if shard["cards_per_node"] and usage.exists():
+                hours = float(regular(usage).read_text())
+                if not 0 <= hours < float("inf"):
+                    raise ValueError(f"Invalid cluster usage for {key}")
+                resources[key]["occupied_card_hours"] = hours
             files = {r["path"]: r for r in report["files"]}
             if len(files) != len(report["files"]) or files.keys() - {
                 f["path"] for f in shard["files"]
@@ -546,11 +493,10 @@ def summary_command(args):
     if args.budget:
         positive(args.ready_epoch, "wheel readiness")
         positive(args.budget, "budget")
-    run_attempt = (args.run_attempt or 1) if args.budget else 0
     result = summarize(
         plan,
         args.results,
-        run_attempt=run_attempt,
+        run_attempt=args.run_attempt if args.budget else 0,
         ready_epoch=args.ready_epoch,
     )
     now = int(time.time())
@@ -560,57 +506,37 @@ def summary_command(args):
         (r["finished"] for r in resources.values()), default=args.ready_epoch
     )
     retry_gap = 0
-    # A summary-only retry keeps the previous execution cost but excludes
-    # the idle gap before the new workflow attempt.
+    # Exclude idle time between attempts from the summary timing metric.
     if (
-        run_attempt > 1
-        and len(resources) == len(plan["shards"])
-        and all(0 < r.get("attempt", 0) < run_attempt for r in resources.values())
+        args.budget
+        and (args.run_attempt or 1) > 1
+        and all(0 < r.get("attempt", 0) < args.run_attempt for r in resources.values())
     ):
         if finished <= args.attempt_start <= now:
             retry_gap = args.attempt_start - finished
         else:
             result["errors"].append("Invalid summary retry start")
-    summary_s = max(0, now - finished - retry_gap)
-    if args.summary_started < 0 or (
-        args.summary_started and not finished + retry_gap <= args.summary_started <= now
-    ):
-        result["errors"].append("Invalid summary runtime start")
     if resources:
-        result["summary_s"] = summary_s
+        result["summary_s"] = max(0, now - finished - retry_gap)
     if args.ready_epoch:
         result["elapsed_s"] = now - args.ready_epoch
+        if args.budget and args.ready_epoch > now:
+            result["errors"].append("Wheel readiness in the future")
         lanes = {}
         for key, data in resources.items():
             lane = "PPU" if data["cards_per_node"] else "CPU"
             lanes[lane] = max(lanes.get(lane, 0), data["finished"] - args.ready_epoch)
-            # Active time includes runner setup, workspace staging and tests.
-            if args.budget and (
-                data["finished"] > now or not 0 <= data["active_s"] <= args.budget
-            ):
-                result["errors"].append(f"{key}: completion outside execution budget")
+            if args.budget and data["finished"] > now:
+                result["errors"].append(f"{key}: test completion in the future")
+            if args.budget and data["execute_s"] > args.budget:
+                result["errors"].append(
+                    f"{key}: exceeded {args.budget}s test budget: {data['execute_s']}s"
+                )
         result["wheel_to_tests_s"] = lanes
-    if args.budget:
-        # Shards run in parallel; only the latest test attempt is charged here.
-        latest_attempt = max(
-            (r.get("attempt", 0) for r in resources.values()), default=0
-        )
-        max_shard_active_s = max(
-            (
-                r["active_s"]
-                for r in resources.values()
-                if r.get("attempt", 0) == latest_attempt
-            ),
-            default=0,
-        )
-        summary_charged_s = (
-            now - args.summary_started if args.summary_started > 0 else summary_s
-        )
-        elapsed = max_shard_active_s + summary_charged_s
-        result["budget_elapsed_s"] = elapsed
-        if not 0 <= elapsed <= args.budget:
-            result["errors"].append(
-                f"Reuse exceeded its {args.budget}s budget: {elapsed}s"
+        if args.budget:
+            # Shards may start at different times or belong to earlier attempts.
+            result["budget_elapsed_s"] = max(
+                (r["execute_s"] for r in resources.values()), default=0
             )
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     lines = [
@@ -643,8 +569,11 @@ def summary_command(args):
         lines.append("\nRemoved modules: " + ", ".join(result["removed"]))
     if args.ready_epoch:
         lines.append(f"\nWheel ready to summary: {result['elapsed_s']}s")
-        if args.budget and result["budget_elapsed_s"] != result["elapsed_s"]:
-            lines.append(f"\nTime charged to PR budget: {result['budget_elapsed_s']}s")
+        if args.budget:
+            lines.append(
+                f"\nLongest shard test time: {result['budget_elapsed_s']}s "
+                f"(limit {args.budget}s)"
+            )
         for lane, duration in result["wheel_to_tests_s"].items():
             lines.append(f"\nWheel ready to {lane} test completion: {duration}s")
     print("\n".join(lines))
@@ -685,13 +614,6 @@ def main(argv=None):
     summary.set_defaults(func=summary_command)
     summary.add_argument("--output", type=Path, default=Path("summary.json"))
     summary.add_argument("--ready-epoch", type=int, default=0)
-    summary.add_argument("--budget", type=int, default=0)
-    summary.add_argument(
-        "--summary-started",
-        type=int,
-        default=0,
-        help="Summary runner start epoch, excluding runner queue time from the budget",
-    )
     summary.add_argument(
         "--attempt-start",
         type=int,
@@ -701,13 +623,16 @@ def main(argv=None):
     summary.add_argument(
         "--run-attempt",
         type=int,
-        help="Require PR execution receipts through this attempt (defaults to 1 with --budget)",
+        help="Require PR execution receipts through this attempt",
     )
     for command in (plan, run):
         command.add_argument("--source", type=Path, default=ROOT)
         command.add_argument("--upstream", type=Path, required=True)
     summary.add_argument("--plan", type=Path, default=Path("plan.json"))
     for command in (run, summary):
+        command.add_argument(
+            "--budget", type=int, default=0, help="Test seconds per shard (0 disables)"
+        )
         command.add_argument("--results", type=Path, required=True)
     args = parser.parse_args(argv)
     for key in ("source", "upstream", "results"):
