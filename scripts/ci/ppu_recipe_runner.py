@@ -215,6 +215,26 @@ def _record_phase(phase: str) -> None:
         Path(phase_file).write_text(phase + "\n", encoding="utf-8")
 
 
+def _read_recorded_phase() -> str | None:
+    phase_file = os.environ.get("PPU_RECIPE_PHASE_FILE")
+    if not phase_file:
+        return None
+    try:
+        return Path(phase_file).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _failed_attempt_phase(attempt: Mapping[str, Any]) -> str | None:
+    if attempt.get("stream_probe", {}).get("status") == "fail":
+        return str(attempt["stream_probe"]["error"])
+    if attempt.get("long_prefill", {}).get("status") == "fail":
+        return "long_prefill_probe"
+    if attempt.get("status") != "pass":
+        return _read_recorded_phase()
+    return None
+
+
 def _wait_server_ready(
     proc: subprocess.Popen[bytes],
     log_path: Path,
@@ -973,6 +993,7 @@ def run_fast_sanity(
         )
 
     attempts: list[dict[str, Any]] = []
+    failure_phases: dict[int, str] = {}
     if layer_mode in {"auto", "2l", "both"} and (
         effective_layers is not None or layer_mode in {"2l", "both"}
     ):
@@ -993,6 +1014,8 @@ def run_fast_sanity(
             max_devices=max_devices,
         )
         attempts.append(res_2l)
+        if phase := _failed_attempt_phase(res_2l):
+            failure_phases[id(res_2l)] = phase
     did_fallback = False
     if (
         layer_mode in {"full", "both"}
@@ -1030,6 +1053,8 @@ def run_fast_sanity(
             max_devices=max_devices,
         )
         attempts.append(res_full)
+        if phase := _failed_attempt_phase(res_full):
+            failure_phases[id(res_full)] = phase
 
     terminal_attempts = [attempts[-1]] if did_fallback else attempts
     stream_failure = next(
@@ -1053,12 +1078,18 @@ def run_fast_sanity(
         None,
     )
     final_attempt = (
-        stream_failure or long_prefill_failure or other_failure or terminal_attempts[-1]
+        stream_failure
+        or long_prefill_failure
+        or other_failure
+        or next(
+            (item for item in terminal_attempts if item["status"] == "pass"),
+            terminal_attempts[-1],
+        )
     )
-    if stream_failure is not None:
-        _record_phase(stream_failure["error"])
-    elif long_prefill_failure is not None:
-        _record_phase("long_prefill_probe")
+    if final_attempt["status"] != "pass" and (
+        failed_phase := failure_phases.get(id(final_attempt))
+    ):
+        _record_phase(failed_phase)
     summary = {
         "tier": "fast_sanity",
         "model_id": policy["model_id"],

@@ -2210,6 +2210,83 @@ def test_layer_mode_both_propagates_long_prefill_failure(
 
 
 @pytest.mark.parametrize(
+    ("fail_stage", "expected_diag"),
+    [
+        ("startup", "server_startup_failed"),
+        ("chat", "chat_probe_failed"),
+    ],
+)
+def test_layer_mode_both_restores_fast_2l_failure_phase_after_fast_full_passes(
+    tmp_path, monkeypatch, fail_stage, expected_diag
+):
+    ppu_recipe_diagnostics = _load_module(
+        "ppu_recipe_diagnostics", CI_DIR / "ppu_recipe_diagnostics.py"
+    )
+    priv_dir = tmp_path / f"both_2l_{fail_stage}"
+    res_dir = priv_dir / "results"
+    res_dir.mkdir(parents=True)
+    (priv_dir / "runtime.log").write_text("started\n", encoding="utf-8")
+    phase_file = priv_dir / "recipe-phase.txt"
+    monkeypatch.setenv("PPU_RECIPE_PHASE_FILE", str(phase_file))
+
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+
+    ready_calls = [0]
+
+    def fake_ready(*args, **kwargs):
+        ready_calls[0] += 1
+        if fail_stage == "startup" and ready_calls[0] == 1:
+            raise RuntimeError("fast_2l exited before ready")
+        return 7.0 if ready_calls[0] == 1 else 35.0
+
+    def respond(req, timeout):
+        body = json.loads(req.data)
+        if req.selector == "/v1/chat/completions":
+            if fail_stage == "chat" and "recipe-fast_2l-" in body["model"]:
+                raise RuntimeError("HTTP 500 on fast_2l chat probe")
+            return BytesIO(
+                json.dumps({"choices": [{"message": {"content": "42"}}]}).encode()
+            )
+        return BytesIO(
+            json.dumps(
+                {
+                    "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 8192, "completion_tokens": 1},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", fake_ready)
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+
+    exit_code = ppu_recipe_runner.main(
+        [
+            "--recipe",
+            str(RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"),
+            "--policy",
+            str(POLICY_DIR / "models" / "glm-5.3.yaml"),
+            "--tier",
+            "fast_sanity",
+            "--layer-mode",
+            "both",
+            "--results-dir",
+            str(res_dir),
+            "--vllm-parser",
+            "skip",
+        ]
+    )
+    assert exit_code == 1
+    summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "fail"
+    assert [a["status"] for a in summary["attempts"]] == ["fail", "pass"]
+    assert summary["config_digest"] == summary["attempts"][0]["config_digest"]
+    assert (
+        ppu_recipe_diagnostics.failure_reason(priv_dir, "fast_sanity") == expected_diag
+    )
+
+
+@pytest.mark.parametrize(
     ("changed_file", "expect_derived"),
     [
         ("vllm_sail/patch/enhancement/attention/glm_shardq.py", True),
