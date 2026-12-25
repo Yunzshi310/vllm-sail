@@ -850,13 +850,26 @@ def _attempt_fast_sanity_once(
                 "probe": probe_res,
             }
             if "long_prefill_tokens" in probe:
-                attempt["long_prefill"] = _send_long_prefill_probe(
-                    port=port,
-                    served_name=base_name,
-                    tokens=probe["long_prefill_tokens"],
-                )
+                _record_phase("long_prefill_probe")
+                t_long = time.monotonic()
+                try:
+                    attempt["long_prefill"] = _send_long_prefill_probe(
+                        port=port,
+                        served_name=base_name,
+                        tokens=probe["long_prefill_tokens"],
+                    )
+                except Exception as exc:
+                    reason = _sanitize_error_text(str(exc))
+                    attempt["status"] = "fail"
+                    attempt["error"] = reason
+                    attempt["long_prefill"] = {
+                        "status": "fail",
+                        "error": reason,
+                        "elapsed_s": round(time.monotonic() - t_long, 3),
+                        "prompt_tokens": probe["long_prefill_tokens"],
+                    }
                 attempt["eval_s"] = round(time.monotonic() - t_eval0, 3)
-            if "stream" in probe:
+            if attempt["status"] == "pass" and "stream" in probe:
                 _record_phase("stream_probe")
                 t_stream = time.monotonic()
                 try:
@@ -988,6 +1001,7 @@ def run_fast_sanity(
             layer_mode == "auto"
             and fallback_full
             and attempts[-1]["status"] != "pass"
+            and "long_prefill" not in attempts[-1]
             and (
                 "stream_probe" not in attempts[-1]
                 or (
@@ -1026,12 +1040,25 @@ def run_fast_sanity(
         ),
         None,
     )
-    final_attempt = stream_failure or next(
-        (item for item in terminal_attempts if item["status"] == "pass"),
-        terminal_attempts[-1],
+    long_prefill_failure = next(
+        (
+            item
+            for item in terminal_attempts
+            if item.get("long_prefill", {}).get("status") == "fail"
+        ),
+        None,
+    )
+    other_failure = next(
+        (item for item in terminal_attempts if item["status"] != "pass"),
+        None,
+    )
+    final_attempt = (
+        stream_failure or long_prefill_failure or other_failure or terminal_attempts[-1]
     )
     if stream_failure is not None:
         _record_phase(stream_failure["error"])
+    elif long_prefill_failure is not None:
+        _record_phase("long_prefill_probe")
     summary = {
         "tier": "fast_sanity",
         "model_id": policy["model_id"],

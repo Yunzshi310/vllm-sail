@@ -2065,6 +2065,176 @@ def test_long_prefill_rejects_incomplete_results(monkeypatch, tokens, ids, reaso
         )
 
 
+def test_long_prefill_failure_records_phase_preserves_timings_and_skips_auto_restart(
+    tmp_path, monkeypatch
+):
+    ppu_recipe_diagnostics = _load_module(
+        "ppu_recipe_diagnostics", CI_DIR / "ppu_recipe_diagnostics.py"
+    )
+    clock = [100.0]
+    monkeypatch.setattr(ppu_recipe_runner.time, "monotonic", lambda: clock[0])
+
+    launches = []
+
+    def fake_launch(*args, **kwargs):
+        launches.append(args)
+        return Mock()
+
+    def fake_ready(*args, **kwargs):
+        clock[0] += 7.0
+        return 7.0
+
+    def fake_urlopen(req, timeout):
+        if req.selector == "/v1/chat/completions":
+            clock[0] += 1.0
+            return BytesIO(
+                json.dumps({"choices": [{"message": {"content": "42"}}]}).encode()
+            )
+        clock[0] += 12.0
+        return BytesIO(
+            json.dumps(
+                {
+                    "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 8191, "completion_tokens": 1},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", fake_launch)
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", fake_ready)
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", fake_urlopen)
+
+    priv_dir = tmp_path / "priv"
+    res_dir = priv_dir / "results"
+    res_dir.mkdir(parents=True)
+    (priv_dir / "runtime.log").write_text("started\n", encoding="utf-8")
+    phase_file = priv_dir / "recipe-phase.txt"
+    monkeypatch.setenv("PPU_RECIPE_PHASE_FILE", str(phase_file))
+
+    exit_code = ppu_recipe_runner.main(
+        [
+            "--recipe",
+            str(RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"),
+            "--policy",
+            str(POLICY_DIR / "models" / "glm-5.3.yaml"),
+            "--tier",
+            "fast_sanity",
+            "--results-dir",
+            str(res_dir),
+            "--vllm-parser",
+            "skip",
+        ]
+    )
+    assert exit_code == 1
+    assert len(launches) == 1
+    summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "fail"
+    assert summary["timings"]["cold_start_s"] == 7.0
+    assert summary["timings"]["nonstream_s"] == 1.0
+    assert summary["timings"]["eval_s"] == 13.0
+    assert summary["attempts"][0]["long_prefill"] == {
+        "status": "fail",
+        "error": "long prefill expected 8192 input tokens and one generated token",
+        "elapsed_s": 12.0,
+        "prompt_tokens": 8192,
+    }
+    assert phase_file.read_text(encoding="utf-8").strip() == "long_prefill_probe"
+    assert (
+        ppu_recipe_diagnostics.failure_reason(priv_dir, "fast_sanity")
+        == "long_prefill_probe_failed"
+    )
+    ppu_recipe.redact_and_verify_public_payload(summary, allow_loopback=True)
+
+
+@pytest.mark.parametrize("failed_mode", ["fast_2l", "fast_full"])
+def test_layer_mode_both_propagates_long_prefill_failure(
+    tmp_path, monkeypatch, failed_mode
+):
+    ppu_recipe_diagnostics = _load_module(
+        "ppu_recipe_diagnostics", CI_DIR / "ppu_recipe_diagnostics.py"
+    )
+    priv_dir = tmp_path / f"both_{failed_mode}"
+    res_dir = priv_dir / "results"
+    res_dir.mkdir(parents=True)
+    (priv_dir / "runtime.log").write_text("started\n", encoding="utf-8")
+    phase_file = priv_dir / "recipe-phase.txt"
+    monkeypatch.setenv("PPU_RECIPE_PHASE_FILE", str(phase_file))
+
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", Mock(return_value=5.0))
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+
+    def respond(req, timeout):
+        if req.selector == "/v1/chat/completions":
+            return BytesIO(
+                json.dumps({"choices": [{"message": {"content": "42"}}]}).encode()
+            )
+        model_name = json.loads(req.data)["model"]
+        tokens = 8191 if f"recipe-{failed_mode}-" in model_name else 8192
+        return BytesIO(
+            json.dumps(
+                {
+                    "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+    exit_code = ppu_recipe_runner.main(
+        [
+            "--recipe",
+            str(RECIPES_DIR / "zai-org" / "GLM-5.3.yaml"),
+            "--policy",
+            str(POLICY_DIR / "models" / "glm-5.3.yaml"),
+            "--tier",
+            "fast_sanity",
+            "--layer-mode",
+            "both",
+            "--results-dir",
+            str(res_dir),
+            "--vllm-parser",
+            "skip",
+        ]
+    )
+    assert exit_code == 1
+    summary = json.loads((res_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "fail"
+    assert [a["mode"] for a in summary["attempts"]] == ["fast_2l", "fast_full"]
+    assert phase_file.read_text(encoding="utf-8").strip() == "long_prefill_probe"
+    assert (
+        ppu_recipe_diagnostics.failure_reason(priv_dir, "fast_sanity")
+        == "long_prefill_probe_failed"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changed_file", "expect_derived"),
+    [
+        ("vllm_sail/patch/enhancement/attention/glm_shardq.py", True),
+        ("vllm_sail/attention/ops/mla_sparse_kpool.py", True),
+        ("vllm_sail/models/qwen4_exp/qwen4_moe.py", False),
+    ],
+)
+def test_glm_attention_and_kpool_changes_select_derived_glm_policies(
+    changed_file, expect_derived
+):
+    matrix = ppu_e2e_select.build_recipe_matrix(
+        "",
+        "fast_sanity",
+        changed_files=[changed_file],
+        pr_default=True,
+    )["include"]
+    keys = {entry["key"] for entry in matrix}
+    assert {"glm-5.3", "glm-5.3-flash"} <= keys
+    derived = {"glm-5.3-decode", "glm-5.3-flash-decode", "glm-5.3-flash-dp-ep"}
+    if expect_derived:
+        assert derived <= keys
+    else:
+        assert keys.isdisjoint(derived)
+
+
 def _stream_event(delta, finish=None):
     chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
     return f"data: {json.dumps(chunk)}\r\n\r\n".encode()
